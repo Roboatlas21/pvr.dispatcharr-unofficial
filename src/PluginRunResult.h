@@ -26,8 +26,10 @@ namespace dispatcharr
 //
 // Zero Kodi/curl/member-state dependency -- pulled out here specifically
 // so it's unit-testable standalone; see ../tests/test_plugin_run_result.cpp.
+// Remove any diagnostic containing the proxy secret after JSON decoding, including a success
+// message that the caller may log. Structured status, retryable and fatal fields remain intact.
 bool UnwrapPluginRunResult(nlohmann::json&& response, const char* pluginLabel, nlohmann::json& resultOut,
-                           std::string& error);
+                           std::string& error, const std::string& proxySecret = {});
 
 // Dispatcharr 0.34.0 runs a plugin action as a Celery task and turns a result whose "status" is "error" into an
 // HTTP 500 carrying {"success": false, "error": ..., "result": <the plugin's own result>} (apps/plugins/tasks.py's

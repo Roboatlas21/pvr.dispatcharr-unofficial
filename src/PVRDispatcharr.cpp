@@ -1114,30 +1114,59 @@ PVRDispatcharr::PVRDispatcharr(const kodi::addon::IInstanceInfo& instance, bool 
   }
 }
 
-void PVRDispatcharr::Initialise()
+// Keep the check and first write together if Kodi constructs two instances concurrently.
+// A partial or conflicting save must never authorize a change of destination.
+static bool CheckProxyBinding(const std::string& origin)
 {
-  // Persist the origin before the first network operation. An edit to Host or
-  // Port must never repurpose a credential saved for the previous server.
+  static std::mutex bindingMutex;
+  std::lock_guard<std::mutex> lock(bindingMutex);
   constexpr const char* binding = "proxy_origin.txt";
   const auto path = kodi::addon::GetUserPath(binding);
-  const auto& proxy = m_client.Proxy();
-  if (proxy.Enabled())
+  const auto pending = path + ".tmp";
+  const bool saved = kodi::vfs::FileExists(path, false);
+  const bool interrupted = kodi::vfs::FileExists(pending, false);
+  if (origin.empty())
   {
-    const auto origin = m_client.ProxyOrigin();
-    std::string owner;
-    // Use addon state rather than a settings write during instance creation.
-    // In Kodi 22 a synchronous settings delivery can deadlock construction.
-    const bool alreadyBound = kodi::vfs::FileExists(path, false);
-    if ((!alreadyBound && !SaveStateFile(binding, origin)) || !ReadStateFile(path, owner) || owner != origin)
+    const bool removedPending = !interrupted || kodi::vfs::DeleteFile(pending);
+    const bool removedSaved = !saved || kodi::vfs::DeleteFile(path);
+    return removedPending && removedSaved;
+  }
+
+  std::string owner;
+  if (saved && (!ReadStateFile(path, owner) || owner != origin))
+    return false;
+  if (interrupted)
+  {
+    if (!ReadStateFile(pending, owner) || owner != origin)
+      return false;
+    if (saved)
+      return kodi::vfs::DeleteFile(pending);
+    if (!kodi::vfs::RenameFile(pending, path))
+      return false;
+  }
+  else if (saved)
+    return true;
+  else if (!SaveStateFile(binding, origin))
+    return false;
+  return ReadStateFile(path, owner) && owner == origin;
+}
+
+void PVRDispatcharr::Initialise()
+{
+  // Bind before the first network operation. A settings write here can deadlock Kodi 22.
+  const auto& proxy = m_client.Proxy();
+  if (!CheckProxyBinding(proxy.Enabled() ? m_client.ProxyOrigin() : std::string{}))
+  {
+    if (proxy.Enabled())
     {
       kodi::QueueNotification(QUEUE_ERROR, "",
                               "Check reverse proxy header, verified HTTPS and server. To change servers, clear both "
                               "proxy settings and restart first.");
       throw std::invalid_argument("Invalid or mismatched reverse proxy settings");
     }
+    kodi::QueueNotification(QUEUE_WARNING, "",
+                            "Could not clear the saved reverse proxy server. Check addon data permissions.");
   }
-  else if (kodi::vfs::FileExists(path, false))
-    kodi::vfs::DeleteFile(path);
 
   if (proxy.Enabled())
     m_relay = std::make_unique<PlaybackRelay>(

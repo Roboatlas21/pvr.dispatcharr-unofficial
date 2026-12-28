@@ -594,7 +594,7 @@ bool DispatcharrClient::Request(const std::string& method, const std::string& pa
   {
     error = "Dispatcharr returned HTTP " + std::to_string(httpCode) + ": " +
             (Proxy().Enabled() ? "response omitted in proxy mode" : dispatcharr::SanitizeServerErrorBody(responseBody));
-    if (errorBodyOut && (!Proxy().Enabled() || responseBody.find(Proxy().value) == std::string::npos))
+    if (errorBodyOut)
     {
       std::string ignoredParseError;
       if (responseBody.empty() || !dispatcharr::ParseJsonResponseBody(responseBody, *errorBodyOut, ignoredParseError))
@@ -1486,7 +1486,7 @@ bool DispatcharrClient::CallTimeshiftPluginAction(const std::string& action, con
     return false;
 
   json result;
-  if (!UnwrapPluginRunResult(std::move(response), "timeshift_buffer", result, error))
+  if (!UnwrapPluginRunResult(std::move(response), "timeshift_buffer", result, error, Proxy().value))
   {
     // result is still populated even on a logical (inner status != "ok")
     // failure -- see UnwrapPluginRunResult()'s own comment -- so this
@@ -1647,7 +1647,7 @@ bool DispatcharrClient::StopTimeshiftBuffer(const std::string& channelUuid, cons
   if (!RequestPluginRun(kTimeshiftPluginRunPath, body, response, error, nullptr, ShortRequestTimeoutMs()))
     return false;
   json result;
-  return UnwrapPluginRunResult(std::move(response), "timeshift_buffer", result, error);
+  return UnwrapPluginRunResult(std::move(response), "timeshift_buffer", result, error, Proxy().value);
 }
 
 std::string DispatcharrClient::LiveTimeshiftAccessToken() const
@@ -1875,7 +1875,7 @@ bool DispatcharrClient::GetRecordingEdl(int recordingId, std::vector<RecordingEd
     return false;
 
   json result;
-  if (!UnwrapPluginRunResult(std::move(response), "recording_edl", result, error))
+  if (!UnwrapPluginRunResult(std::move(response), "recording_edl", result, error, Proxy().value))
     return false;
 
   // The field-mapping/validity-filter logic itself lives in
@@ -4842,7 +4842,7 @@ bool DispatcharrClient::RefreshLiveManifest(bool force, std::string& error, bool
     return false;
 
   json result;
-  if (!UnwrapPluginRunResult(std::move(response), "timeshift_buffer", result, error))
+  if (!UnwrapPluginRunResult(std::move(response), "timeshift_buffer", result, error, Proxy().value))
   {
     // result is still populated (empty json() if the outer envelope itself
     // failed) -- FieldOr() on that safely yields false either way, matching

@@ -74,6 +74,12 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         action, params = request["action"], request["params"]
         channel = params["channel_uuid"]
         result = {"status": "ok"}
+        if action == "start_buffer" and channel in ("escaped-error", "escaped-message"):
+            # Both the old 200 envelope and Dispatcharr 0.34's 500 can carry decoded errors.
+            outer = channel == "escaped-error"
+            result = {"status": "error", "retryable": True, "message": SECRET}
+            payload = json.dumps({"success": not outer, "result": result, "error": SECRET})
+            return self.reply(500 if outer else 200, payload.replace(SECRET, r"\u0070" + SECRET[1:]).encode())
         if action == "start_buffer":
             viewers[channel] = params["viewer_id"]
             self.check(len(viewers[channel]) == 16, "missing viewer")
@@ -162,7 +168,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             first, last = self.headers["Range"].split("=")[1].split("-")
             start, end = int(first), min(int(last or 9), 9)
             if start > 9:
-                return self.reply(416, Content_Range="bytes */10")
+                return self.reply(416, b"outside range", Content_Range="bytes */10")
             return self.reply(
                 206, DATA[start : end + 1], Content_Range=f"bytes {start}-{end}/10", Accept_Ranges="bytes"
             )
@@ -180,6 +186,8 @@ def request(url, method="GET", **headers):
         data = resp.read()
         assert SECRET not in str(resp.headers) and SECRET.encode() not in data
         assert not resp.getheader("Location")
+        if resp.status == 416:
+            assert resp.getheader("Content-Length") == ("13" if method == "HEAD" else "0")
         return resp.status, data, resp.getheader("Content-Range")
     finally:
         conn.close()
@@ -201,11 +209,12 @@ def run():
         try:
             urls = [proc.stdout.readline().strip() for _ in range(5)]
             assert all(urls), "helper exited before registration"
-            live, archive, redirect, logo, hop = urls
+            live, redirect, hop, archive, logo = urls
             assert "archive" not in archive
             assert request(live, Authorization="unused")[:2] == (200, DATA)
             assert request(archive, Range="bytes=3-6") == (206, b"3456", "bytes 3-6/10")
             assert request(archive, Range="bytes=11-") == (416, b"", "bytes */10")
+            assert request(archive, "HEAD", Range="bytes=11-") == (416, b"", "bytes */10")
             assert request(redirect, "HEAD")[0] == 200
             assert request(redirect)[0] == 502
             assert request(hop)[:2] == (200, DATA)
@@ -213,6 +222,16 @@ def run():
             assert request(live, "POST")[0] == 404
             assert request(live, Host="other.example")[0] == 404
             assert request(live + "0")[0] == 404
+            proc.stdin.write("pause\n")
+            proc.stdin.flush()
+            assert proc.stdout.readline().strip() == "paused"
+            assert request(live)[0] == 404
+            assert request(archive, Range="bytes=1-3") == (206, b"123", "bytes 1-3/10")
+            assert request(logo)[:2] == (200, b"image")
+            proc.stdin.write("switch\n")
+            proc.stdin.flush()
+            assert proc.stdout.readline().strip() == "switched"
+            assert request(archive)[0] == 404
             proc.stdin.write("stop\n")
             proc.stdin.flush()
             proc.wait(10)

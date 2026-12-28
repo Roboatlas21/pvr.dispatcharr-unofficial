@@ -32,6 +32,7 @@ namespace
 using Clock = std::chrono::steady_clock;
 using Socket = curl_socket_t;
 constexpr auto kLogos = "/api/channels/logos/";
+constexpr auto kCatchup = "/proxy/catchup/";
 
 std::string Trim(const std::string& text)
 {
@@ -121,9 +122,11 @@ struct Transfer
   Socket socket;
   const std::atomic<bool>& stop;
   CURL* curl;
+  bool head;
   bool started = false;
   size_t discarded = 0;
   std::string responseFields;
+  std::string contentLength;
   bool Reply(long status)
   {
     if (started)
@@ -135,7 +138,11 @@ struct Transfer
                                          : "Error") +
                         "\r\nConnection: close\r\nCache-Control: no-store\r\n";
     if (status == 200 || status == 206 || status == 416)
+    {
       reply += responseFields;
+      // A range error keeps Content-Range, but the upstream error body never reaches Kodi.
+      reply += (status == 416 && !head) ? "Content-Length: 0\r\n" : contentLength;
+    }
     reply += "\r\n";
     return Send(socket, reply.data(), reply.size(), stop);
   }
@@ -149,7 +156,10 @@ struct Transfer
     const size_t len = size * count;
     std::string line(data, len);
     if (line.rfind("HTTP/", 0) == 0)
+    {
       t.responseFields.clear();
+      t.contentLength.clear();
+    }
     if (len < 3 || len > 256 || line.substr(len - 2) != "\r\n")
       return len;
     line.resize(len - 2);
@@ -160,15 +170,16 @@ struct Transfer
     auto value = Trim(line.substr(pos + 1));
     if (value.empty() || t.responseFields.size() > 1024)
       return len;
-    if ((name == "content-length" && value.find_first_not_of("0123456789") == std::string::npos) ||
-        (name == "accept-ranges" && value == "bytes") ||
-        (name == "content-range" && value.rfind("bytes ", 0) == 0 &&
-         value.find_first_not_of("0123456789-/*", 6) == std::string::npos) ||
-        (name == "content-type" &&
-         value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-+.") ==
-             std::string::npos &&
-         (value.rfind("video/", 0) == 0 || value.rfind("audio/", 0) == 0 || value.rfind("image/", 0) == 0 ||
-          value == "application/octet-stream")))
+    if (name == "content-length" && value.find_first_not_of("0123456789") == std::string::npos)
+      t.contentLength = "Content-Length: " + value + "\r\n";
+    else if ((name == "accept-ranges" && value == "bytes") ||
+             (name == "content-range" && value.rfind("bytes ", 0) == 0 &&
+              value.find_first_not_of("0123456789-/*", 6) == std::string::npos) ||
+             (name == "content-type" &&
+              value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-+.") ==
+                  std::string::npos &&
+              (value.rfind("video/", 0) == 0 || value.rfind("audio/", 0) == 0 || value.rfind("image/", 0) == 0 ||
+               value == "application/octet-stream")))
       t.responseFields += name + ": " + value + "\r\n";
     return len;
   }
@@ -218,7 +229,7 @@ bool relay::AllowedMedia(const std::string& url, const std::string& origin)
   if (pathAt == std::string::npos)
     return false;
   const auto path = url.substr(pathAt, url.find('?', pathAt) - pathAt);
-  for (const std::string prefix : {"/proxy/ts/stream/", "/proxy/catchup/", kLogos})
+  for (const std::string prefix : {"/proxy/ts/stream/", kCatchup, kLogos})
   {
     if (path.rfind(prefix, 0) != 0)
       continue;
@@ -309,9 +320,14 @@ struct PlaybackRelay::Server
   };
   std::map<std::string, Route> routes;
   std::map<std::string, std::string> logos;
+  // Kodi can pause, drop the connection and later seek with the same URL. Keep at most
+  // one catch-up URL past the idle cutoff. Every read still requires a valid server session.
+  std::string currentCatchup;
+  const RouteClock routeNow;
 
-  Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice)
-      : origin(std::move(base)), proxy(std::move(auth)), timeout(seconds), onRedirect(std::move(notice))
+  Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice, RouteClock clock)
+      : origin(std::move(base)), proxy(std::move(auth)), timeout(seconds), onRedirect(std::move(notice)),
+        routeNow(clock ? clock : Clock::now)
   {
     if (!proxy.Enabled() || !proxy.Valid() || !SafeProxyUrl(origin, origin))
       throw std::invalid_argument("Invalid relay settings");
@@ -356,13 +372,17 @@ struct PlaybackRelay::Server
     CloseSocket(listener);
   }
 
+  bool Expired(const std::string& id, const Route& route, Clock::time_point now) const
+  {
+    return !route.logo && !route.active && id != currentCatchup && route.lastUsed < now - 5min;
+  }
+
   void Expire()
   {
-    const auto cutoff = Clock::now() - 5min;
+    const auto now = routeNow();
     for (auto it = routes.begin(); it != routes.end();)
     {
-      const auto& route = it->second;
-      if (!route.logo && route.active == 0 && route.lastUsed < cutoff)
+      if (Expired(it->first, it->second, now))
         it = routes.erase(it);
       else
         ++it;
@@ -374,8 +394,12 @@ struct PlaybackRelay::Server
     if (stop || !relay::AllowedMedia(url, origin))
       return {};
     std::lock_guard<std::mutex> lock(mutex);
+    if (stop)
+      return {};
     const auto prefix = "http://" + host + "/";
-    const bool logo = url.find(kLogos, 8) == url.find('/', 8);
+    const auto path = url.find('/', 8);
+    const bool logo = url.find(kLogos, 8) == path;
+    const bool catchup = url.find(kCatchup, 8) == path;
     if (logo)
     {
       const auto it = logos.find(url);
@@ -386,15 +410,21 @@ struct PlaybackRelay::Server
     }
     else
     {
+      // Kodi may request the same programme twice on start. Both lookups must
+      // return the same retained URL, regardless of which one the player uses.
+      if (catchup && !currentCatchup.empty() && routes.at(currentCatchup).url == url)
+        return prefix + currentCatchup;
       Expire();
       if (routes.size() - logos.size() >= 256)
         return {};
     }
     const std::string id = NewId();
-    if (!routes.emplace(id, Route{url, Clock::now(), logo}).second)
+    if (!routes.emplace(id, Route{url, routeNow(), logo}).second)
       return {};
     if (logo)
       logos.emplace(url, id);
+    else
+      currentCatchup = catchup ? id : std::string{};
     return prefix + id;
   }
 
@@ -414,7 +444,12 @@ struct PlaybackRelay::Server
       }
       const int ready = WaitForSocketReady(listener, false, 200ms);
       if (ready < 0)
+      {
+        // The wait retries interruptions. A permanent failure must stop registrations
+        // before this worker joins the outstanding connections.
+        stop = true;
         break;
+      }
       if (ready == 0)
         continue;
       sockaddr_in peer{};
@@ -490,7 +525,7 @@ struct PlaybackRelay::Server
       if (it != routes.end())
       {
         auto& route = it->second;
-        if (route.logo || route.active || route.lastUsed >= Clock::now() - 5min)
+        if (!Expired(it->first, route, routeNow()))
         {
           url = route.url;
           logo = route.logo;
@@ -515,7 +550,7 @@ struct PlaybackRelay::Server
     std::lock_guard<std::mutex> lock(mutex);
     auto& route = routes.at(request.id);
     --route.active;
-    route.lastUsed = Clock::now();
+    route.lastUsed = routeNow();
   }
 
   void Stream(Socket client, std::string url, const relay::Request& request, bool logo)
@@ -526,7 +561,7 @@ struct PlaybackRelay::Server
     auto* curl = handle.get();
     if (!curl || !headers)
       return;
-    Transfer transfer{client, stop, curl};
+    Transfer transfer{client, stop, curl, request.head};
     if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
@@ -548,6 +583,7 @@ struct PlaybackRelay::Server
       if (!SafeProxyUrl(url, origin) || curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) != CURLE_OK)
         break;
       transfer.responseFields.clear();
+      transfer.contentLength.clear();
       auto res = curl_easy_perform(curl);
       if (transfer.started || stop)
         return;
@@ -578,8 +614,10 @@ struct PlaybackRelay::Server
   }
 };
 
-PlaybackRelay::PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect)
-    : m_server(std::make_unique<Server>(std::move(origin), std::move(proxy), timeoutSeconds, std::move(onRedirect)))
+PlaybackRelay::PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
+                             RouteClock routeClock)
+    : m_server(std::make_unique<Server>(std::move(origin), std::move(proxy), timeoutSeconds, std::move(onRedirect),
+                                        routeClock))
 {
 }
 PlaybackRelay::~PlaybackRelay() = default;

@@ -14,7 +14,10 @@ namespace dispatcharr
 class PlaybackRelay
 {
 public:
-  PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect);
+  // A separate clock for route retention allows a pause to be simulated without changing I/O deadlines.
+  using RouteClock = std::chrono::steady_clock::time_point (*)();
+  PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
+                RouteClock routeClock = std::chrono::steady_clock::now);
   ~PlaybackRelay();
   PlaybackRelay(const PlaybackRelay&) = delete;
   PlaybackRelay& operator=(const PlaybackRelay&) = delete;

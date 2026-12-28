@@ -10,8 +10,27 @@ namespace dispatcharr
 {
 
 bool UnwrapPluginRunResult(nlohmann::json&& response, const char* pluginLabel, nlohmann::json& resultOut,
-                           std::string& error)
+                           std::string& error, const std::string& proxySecret)
 {
+  // The wire form can hide the credential behind JSON escapes. Drop the decoded field
+  // to use the caller's normal fallback, without copying or walking a whole manifest.
+  if (!proxySecret.empty())
+  {
+    const auto redact = [&](nlohmann::json& object)
+    {
+      for (const auto* name : {"error", "message"})
+      {
+        auto field = object.find(name);
+        if (field != object.end() && field->is_string() &&
+            field->get_ref<const std::string&>().find(proxySecret) != std::string::npos)
+          object.erase(field);
+      }
+    };
+    redact(response);
+    auto result = response.find("result");
+    if (result != response.end())
+      redact(*result);
+  }
   const bool success = FieldOr(response, "success", false);
   if (!success)
     error = FieldOr<std::string>(response, "error", std::string(pluginLabel) + " plugin call did not succeed");
