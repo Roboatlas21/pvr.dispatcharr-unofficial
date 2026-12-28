@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #else
+#include <cerrno>
 #include <poll.h>
 #endif
 
@@ -30,7 +31,18 @@ int WaitForSocketReady(curl_socket_t sockfd, bool forWrite, std::chrono::millise
   pfd.events = forWrite ? POLLOUT : POLLIN;
   // poll() takes an int; no wait here is ever long enough to overflow it, but clamp anyway.
   const long long ms = remaining.count() > 0x7fffffffLL ? 0x7fffffffLL : remaining.count();
-  const int rc = poll(&pfd, 1, static_cast<int>(ms));
+  // A handled signal must not permanently disable the playback listener. Retry within
+  // the original deadline so repeated signals cannot extend shutdown or socket waits.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  int timeout = static_cast<int>(ms);
+  int rc = 0;
+  while ((rc = poll(&pfd, 1, timeout)) < 0 && errno == EINTR)
+  {
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (left.count() <= 0)
+      return 0;
+    timeout = static_cast<int>(left.count());
+  }
   if (rc > 0 && (pfd.revents & POLLNVAL))
     return -1; // not an open descriptor
   return rc;

@@ -7,6 +7,8 @@
 
 #include <curl/curl.h>
 #include <cassert>
+#include <cerrno>
+#include <poll.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +23,28 @@ extern "C" CURL* __wrap_curl_easy_init()
   if (curl)
     curl_easy_setopt(curl, CURLOPT_CAINFO, std::getenv("PROXY_TEST_CERT"));
   return curl;
+}
+
+// Only this driver wraps poll. Arm a fault while the listener is the sole waiter.
+static std::atomic<int> nextWaitError{0};
+extern "C" int __real_poll(pollfd*, nfds_t, int);
+extern "C" int __wrap_poll(pollfd* fds, nfds_t n, int timeout)
+{
+  if (n == 1 && timeout == 200 && fds[0].events == POLLIN)
+  {
+    if (const int fault = nextWaitError.exchange(0))
+    {
+      errno = fault;
+      return -1;
+    }
+  }
+  return __real_poll(fds, n, timeout);
+}
+
+static std::atomic<int> pausedMinutes{0};
+static std::chrono::steady_clock::time_point RouteTime()
+{
+  return std::chrono::steady_clock::now() + std::chrono::minutes(pausedMinutes.load());
 }
 
 int main(int argc, char** argv)
@@ -48,6 +72,12 @@ int main(int argc, char** argv)
     assert(client.GetChannels(channels, error) && channels.size() == 1);
     assert(client.GetXmlTvGuide(guide, error) && guide == "<tv/>");
     assert(!client.GetXmlTvGuide(guide, error, nullptr, 2));
+    for (const auto* channel : {"escaped-error", "escaped-message"})
+    {
+      bool retryable = false;
+      assert(!client.StartTimeshiftBuffer(channel, error, &retryable));
+      assert(retryable && !error.empty() && error.find(config.proxy.value) == std::string::npos);
+    }
     uint8_t liveBytes[4]{};
     for (const auto* channel : {"test", "fallback"})
     {
@@ -91,21 +121,43 @@ int main(int argc, char** argv)
     assert(client.ReadRecordingStream(bytes, 4) == 4);
     client.CloseRecordingStream();
     assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
-    PlaybackRelay relay(client.ProxyOrigin(), config.proxy, 5, [&] { ++refused; });
+    nextWaitError = EINTR;
+    PlaybackRelay relay(client.ProxyOrigin(), config.proxy, 5, [&] { ++refused; }, RouteTime);
     const std::string base = client.ProxyOrigin();
-    for (const auto& url :
-         {base + "/proxy/ts/stream/test?output_format=mpegts", playback, base + "/proxy/ts/stream/redirect",
-          client.GetChannelLogoUrl(7), base + "/proxy/ts/stream/hop"})
+    for (const auto& url : {base + "/proxy/ts/stream/test?output_format=mpegts", base + "/proxy/ts/stream/redirect",
+                            base + "/proxy/ts/stream/hop", playback, client.GetChannelLogoUrl(7)})
     {
       auto local = relay.Register(url);
       assert(local.find("http://127.0.0.1:") == 0 && local.find(config.proxy.value) == std::string::npos);
+      if (url == playback)
+        assert(relay.Register(playback) == local);
       std::cout << local << std::endl;
     }
     std::string done;
     std::getline(std::cin, done);
+    assert(done == "pause" && nextWaitError == 0);
+    pausedMinutes = 6;
+    std::cout << "paused" << std::endl;
+    std::getline(std::cin, done);
+    assert(done == "switch");
+    // The new live stream releases the retained catch-up URL. Exercise both
+    // registration-time cleanup and the per-request expiration check.
+    assert(!relay.Register(base + "/proxy/ts/stream/other").empty());
+    pausedMinutes = 12;
+    std::cout << "switched" << std::endl;
+    std::getline(std::cin, done);
     assert(done == "stop");
     relay.Stop();
     assert(refused == 1);
+
+    nextWaitError = EIO;
+    PlaybackRelay failed(base, config.proxy, 5, {});
+    for (int i = 0; i < 200 && nextWaitError != 0; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(nextWaitError == 0);
+    for (int i = 0; i < 100 && !failed.Register(playback).empty(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(failed.Register(playback).empty());
   }
   config.proxy.value = "rejected-test-value";
   {

@@ -8,6 +8,31 @@
 using namespace dispatcharr;
 using json = nlohmann::json;
 
+TEST_CASE("Plugin diagnostics redact decoded secrets without losing control fields", "[PluginRunResult][proxy]")
+{
+  const std::string secret = "a\"b";
+  json response = json::parse(
+      R"({"success":false,"error":"echo \u0061\"b","result":{"status":"error","message":"a\"b","retryable":true,"fatal":false}})");
+  json result;
+  std::string error;
+  CHECK_FALSE(UnwrapPluginRunResult(std::move(response), "test", result, error, secret));
+  CHECK(error == "test plugin call did not succeed");
+  CHECK_FALSE(result.contains("message"));
+  CHECK(result.at("retryable") == true);
+  CHECK(result.at("fatal") == false);
+  for (const auto* status : {"error", "ok"})
+  {
+    response = {{"success", true}, {"result", {{"status", status}, {"message", "value " + secret}}}};
+    error.clear();
+    CHECK(UnwrapPluginRunResult(std::move(response), "test", result, error, secret) == (std::string(status) == "ok"));
+    CHECK(error.find(secret) == std::string::npos);
+    CHECK_FALSE(result.contains("message"));
+  }
+  response = {{"success", false}, {"error", "buffer full"}};
+  CHECK_FALSE(UnwrapPluginRunResult(std::move(response), "test", result, error, secret));
+  CHECK(error == "buffer full");
+}
+
 TEST_CASE("UnwrapPluginRunResult succeeds when both envelope and inner status are ok", "[PluginRunResult]")
 {
   json response = {{"success", true}, {"result", {{"status", "ok"}, {"playlist_url", "http://example/live.m3u8"}}}};

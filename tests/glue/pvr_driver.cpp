@@ -553,6 +553,62 @@ int main(int argc, char** argv)
   KODI_ADDON_INSTANCE_STRUCT* inst = MakePvrInstanceStruct();
   long c0 = ms();
   PVRDispatcharr* pvr;
+  if (what == "proxy_binding")
+  {
+    // Stop successful constructions immediately after the binding check, before any request.
+    g_throwOnSetting = "channel_refresh_hours";
+    set("use_https", "true");
+    set("verify_ssl", "true");
+    set("proxy_header_name", "X-Dispatcharr-Proxy");
+    set("proxy_header_value", "proxy-test-canary");
+    const auto path = g_userPath + "/proxy_origin.txt";
+    const auto pending = path + ".tmp";
+    const auto origin = "https://127.0.0.1:" + std::to_string(g_port);
+    const auto accepted = []()
+    {
+      kodi::addon::IInstanceInfo info(MakePvrInstanceStruct());
+      try
+      {
+        PVRDispatcharr instance(info);
+        FAIL("construction went beyond the proxy binding test");
+      }
+      catch (const std::invalid_argument&)
+      {
+        return false;
+      }
+      catch (const std::bad_alloc&)
+      {
+        return true;
+      }
+      return false;
+    };
+    std::ofstream(pending) << origin;
+    set("port", g_port == 443 ? "8443" : "443");
+    if (accepted() || std::filesystem::exists(path) || !std::filesystem::exists(pending))
+      FAIL("an interrupted proxy binding was overwritten for a different server");
+    set("port", std::to_string(g_port));
+    g_refuseRename = 2;
+    if (accepted())
+      FAIL("a failed recovery authorized proxy requests");
+    g_refuseRename = 0;
+    if (!accepted() || !std::filesystem::exists(path) || std::filesystem::exists(pending))
+      FAIL("could not recover the matching origin");
+    std::ofstream(pending) << "partial";
+    if (accepted())
+      FAIL("conflicting proxy bindings were accepted");
+    set("proxy_header_name", "");
+    set("proxy_header_value", "");
+    if (!accepted() || std::filesystem::exists(path) || std::filesystem::exists(pending))
+      FAIL("proxy reset left a binding");
+    set("proxy_header_name", "X-Dispatcharr-Proxy");
+    set("proxy_header_value", "proxy-test-canary");
+    if (!accepted() || !accepted())
+      FAIL("failed to create and reload a fresh binding");
+    g_throwOnSetting = nullptr;
+    curl_global_cleanup();
+    printf("RESULT fails=%d\n", g_fail.load());
+    return g_fail.load() ? 1 : 0;
+  }
   if (what == "escaped_exception_ctor")
   {
     // The constructor throws after the startup login has scheduled a connection report on a detached thread: reading

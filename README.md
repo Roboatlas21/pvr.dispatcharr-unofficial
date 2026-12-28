@@ -27,8 +27,9 @@ The upstream repository instructions below install the stock client and may repl
 
 To change servers or disable this feature, clear both proxy fields and restart the client first.
 The next setup binds the credential to the new HTTPS origin. Local playback URLs can appear in
-debug logs and are valid on the device while active and for five minutes of inactivity. Cached
-logo URLs last for the client instance. Avoid sharing unredacted logs.
+debug logs and normally expire after five idle minutes. The current catch-up URL survives a pause
+until the relay registers another programme or live stream, or the addon stops. Dispatcharr still
+controls the upstream session lifetime. Logo URLs last for the addon instance. Keep debug logs private.
 
 **This is an unofficial, community-maintained addon.** It is not
 affiliated with, endorsed by, or supported by the

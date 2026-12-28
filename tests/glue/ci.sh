@@ -133,6 +133,7 @@ run_long "in-progress, cold open while segment HEADs are slow" TMO=5 T=120 -- ip
 run "in-progress, hung API"      TMO=30 T=300 -- ip_blackhole_close
 run "in-progress, 500 blip"      TMO=30 T=120 IP_EXPECT_RESUME=1 -- ip 9000 "2000:ip_seg_status=500;5500:ip_seg_status=0"
 run "destroy with streams open"  TMO=30 T=120 -- dtor_inflight
+run "PVR: interrupted proxy origin binding and reset" BIN=pvr_harness T=30 -- proxy_binding
 run "PVR surface: functional"    BIN=pvr_harness T=180 -- functional
 run "PVR: timer ids out of range" BIN=pvr_harness T=60 -- timer_id_range
 run "PVR: watched marks and resume points kept by the addon" BIN=pvr_harness T=60 -- play_state
