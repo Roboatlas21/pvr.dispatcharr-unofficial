@@ -18,6 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 
 SECRET = "proxy-test-canary"
 DATA = b"0123456789"
+PROGRAMME = bytes(range(251)) * 65536
+programme_sent = threading.Event()
 TOKEN = "buffer_canary-12"
 ETAG = '"revision-1"'
 GROWN_ETAG = '"revision-2"'
@@ -164,6 +166,11 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "player header copied")
         if path.startswith("/proxy/catchup/"):
             self.check(self.path.endswith("session_id=archive"), "lost catch-up session")
+            if self.command == "GET" and "Range" not in self.headers:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+                self.reply(200, PROGRAMME, Content_Type="video/mp2t")
+                programme_sent.set()
+                return
         if "Range" in self.headers:
             first, last = self.headers["Range"].split("=")[1].split("-")
             start, end = int(first), min(int(last or 9), 9)
@@ -193,6 +200,27 @@ def request(url, method="GET", **headers):
         conn.close()
 
 
+def pause_open_get(url):
+    """Keep the original GET open without draining it past the normal 15-second send deadline."""
+    parsed = urlsplit(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=12)
+    try:
+        conn.sock = socket.socket()
+        conn.sock.settimeout(12)
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        conn.sock.connect((parsed.hostname, parsed.port))
+        conn.request("GET", parsed.path)
+        response = conn.getresponse()
+        assert response.status == 200 and response.read(188) == PROGRAMME[:188]
+        # The fake upstream must still be backpressured. No reconnect, retry or seeking.
+        assert not programme_sent.wait(17), "programme fit in buffers, pause test was inconclusive"
+        assert response.read() == PROGRAMME[188:]
+        assert programme_sent.wait(2)
+        print("Verified byte-exact catch-up resume after 17 seconds of backpressure on one GET.")
+    finally:
+        conn.close()
+
+
 def run():
     env = dict(os.environ, PROXY_TEST_CERT=str(cert), GLUE_LOG="1")
     with (
@@ -212,6 +240,7 @@ def run():
             live, redirect, hop, archive, logo = urls
             assert "archive" not in archive
             assert request(live, Authorization="unused")[:2] == (200, DATA)
+            pause_open_get(archive)
             assert request(archive, Range="bytes=3-6") == (206, b"3456", "bytes 3-6/10")
             assert request(archive, Range="bytes=11-") == (416, b"", "bytes */10")
             assert request(archive, "HEAD", Range="bytes=11-") == (416, b"", "bytes */10")

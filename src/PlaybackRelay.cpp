@@ -7,6 +7,7 @@
 #include <bcrypt.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -92,12 +93,32 @@ bool Nonblocking(Socket s)
 #endif
 }
 
-// Slow consumers apply backpressure directly to curl. Never accumulate media in memory.
-bool Send(Socket s, const char* data, size_t len, const std::atomic<bool>& stop)
+// Kodi can pause without closing its catch-up GET. Once the socket fills, let one
+// reader hold its current curl chunk until resume, disconnect, replacement or shutdown.
+// All other readers, headers and error responses keep the normal write deadline.
+struct CatchupPause
 {
-  auto deadline = Clock::now() + 15s;
-  while (len && !stop && Clock::now() < deadline)
+  std::mutex& slot;
+  std::function<bool()> stillCurrent;
+};
+
+bool Send(Socket s, const char* data, size_t len, const std::atomic<bool>& stop, const CatchupPause* pause = nullptr)
+{
+  const auto deadline = Clock::now() + 15s;
+  std::unique_lock<std::mutex> held;
+  while (len && !stop)
   {
+    if (Clock::now() >= deadline)
+    {
+      if (!pause || !pause->stillCurrent() || WaitForSocketReady(s, false, 0ms) != 0)
+        return false;
+      if (!held.owns_lock())
+      {
+        held = std::unique_lock<std::mutex>(pause->slot, std::try_to_lock);
+        if (!held.owns_lock())
+          return false;
+      }
+    }
     const int ready = WaitForSocketReady(s, true, 200ms);
     if (ready < 0)
       return false;
@@ -109,7 +130,19 @@ bool Send(Socket s, const char* data, size_t len, const std::atomic<bool>& stop)
     constexpr int flags = 0;
 #endif
     auto sent = send(s, data, static_cast<int>(len), flags);
-    if (sent <= 0)
+    if (sent < 0)
+    {
+#ifdef _WIN32
+      const int err = WSAGetLastError();
+      if (err == WSAEWOULDBLOCK || err == WSAEINTR)
+        continue;
+#else
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        continue;
+#endif
+      return false;
+    }
+    if (sent == 0)
       return false;
     data += sent;
     len -= sent;
@@ -123,6 +156,7 @@ struct Transfer
   const std::atomic<bool>& stop;
   CURL* curl;
   bool head;
+  const CatchupPause& pause;
   bool started = false;
   size_t discarded = 0;
   std::string responseFields;
@@ -203,7 +237,7 @@ struct Transfer
     }
     if (status != 200 && status != 206)
       return 0;
-    if (!t.Reply(status) || !Send(t.socket, data, size * count, t.stop))
+    if (!t.Reply(status) || !Send(t.socket, data, size * count, t.stop, &t.pause))
       return 0;
     return size * count;
   }
@@ -323,6 +357,7 @@ struct PlaybackRelay::Server
   // Kodi can pause, drop the connection and later seek with the same URL. Keep at most
   // one catch-up URL past the idle cutoff. Every read still requires a valid server session.
   std::string currentCatchup;
+  std::mutex pausedReader;
   const RouteClock routeNow;
 
   Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice, RouteClock clock)
@@ -561,7 +596,12 @@ struct PlaybackRelay::Server
     auto* curl = handle.get();
     if (!curl || !headers)
       return;
-    Transfer transfer{client, stop, curl, request.head};
+    const CatchupPause pause{pausedReader, [this, &request]
+                             {
+                               std::lock_guard<std::mutex> lock(mutex);
+                               return currentCatchup == request.id;
+                             }};
+    Transfer transfer{client, stop, curl, request.head, pause};
     if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
