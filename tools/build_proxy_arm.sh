@@ -37,6 +37,7 @@ cp -R /usr/include/x86_64-linux-gnu/curl "$out/"
 export CXX="$triplet-g++"
 deps=build-tests/_deps
 flags=(-std=c++17 -O2 -DNDEBUG -fPIC -pthread -I"$KODI_INCLUDE" -I"$deps/json-src/single_include" -I"$deps/pugixml-src/src" -I"$out")
+# shellcheck disable=SC2016 # each child bash expands its arguments after xargs appends the source path
 printf '%s\0' src/*.cpp "$deps/pugixml-src/src/pugixml.cpp" | xargs -0 -P 3 -n1 bash -c \
   'src=${*: -1}; "$CXX" "${@:1:$#-1}" -c "$src" -o "build-arm/obj/$(basename "$src").o"' _ "${flags[@]}"
 cd "$out"
