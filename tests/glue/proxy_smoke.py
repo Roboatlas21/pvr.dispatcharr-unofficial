@@ -20,6 +20,8 @@ SECRET = "proxy-test-canary"
 DATA = b"0123456789"
 TOKEN = "buffer_canary-12"
 ETAG = '"revision-1"'
+GROWN_ETAG = '"revision-2"'
+manifests = {}
 viewers = {}
 stopped = []
 conditional = []
@@ -47,6 +49,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             errors.append(why)
 
     def manifest(self, channel):
+        manifests[channel] = manifests.get(channel, 0) + 1
         result = {
             "status": "ok",
             "http_port": forbidden.server_port,
@@ -58,7 +61,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                     "duration_ms": 2000,
                     "byte_size": len(DATA),
                 }
-                for seq in range(3)
+                for seq in range(3 if manifests[channel] == 1 else 6)
             ],
         }
         if channel != "fallback":
@@ -112,10 +115,11 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             if channel == "denied":
                 return self.reply(403)
             if name == "manifest.json":
-                if self.headers.get("If-None-Match") == ETAG:
+                if self.headers.get("If-None-Match") == GROWN_ETAG:
                     conditional.append(channel)
-                    return self.reply(304, ETag=ETAG)
-                return self.reply(200, json.dumps(self.manifest(channel)).encode(), ETag=ETAG)
+                    return self.reply(304, ETag=GROWN_ETAG)
+                body = json.dumps(self.manifest(channel)).encode()
+                return self.reply(200, body, ETag=ETAG if manifests[channel] == 1 else GROWN_ETAG)
             if name == "live.m3u8":
                 self.check(self.command == "HEAD", "playlist probe")
                 return self.reply(200)
