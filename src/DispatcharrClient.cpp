@@ -585,7 +585,7 @@ bool DispatcharrClient::Request(const std::string& method, const std::string& pa
   {
     error = "Dispatcharr returned HTTP " + std::to_string(httpCode) + ": " +
             (Proxy().Enabled() ? "response omitted in proxy mode" : dispatcharr::SanitizeServerErrorBody(responseBody));
-    if (errorBodyOut)
+    if (errorBodyOut && (!Proxy().Enabled() || responseBody.find(Proxy().value) == std::string::npos))
     {
       std::string ignoredParseError;
       if (responseBody.empty() || !dispatcharr::ParseJsonResponseBody(responseBody, *errorBodyOut, ignoredParseError))
@@ -602,7 +602,11 @@ bool DispatcharrClient::Request(const std::string& method, const std::string& pa
 
   bool droppedTooDeep = false;
   if (!dispatcharr::ParseJsonResponseBody(responseBody, responseOut, error, &droppedTooDeep))
+  {
+    if (Proxy().Enabled())
+      error = "Invalid JSON response in proxy mode";
     return false;
+  }
   if (droppedTooDeep)
     kodi::Log(ADDON_LOG_WARNING,
               "pvr.dispatcharr-unofficial: Dispatcharr's answer to %s nests deeper than %zu levels; the deeper part "

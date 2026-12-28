@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: proxy-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -46,7 +46,8 @@ jobs:
       - name: Run integration tests
         if: matrix.task == 'glue'
         run: |
-          tests/glue/build.sh asan
+          PROXY_TEST=1 tests/glue/build.sh asan
+          timeout 45s python3 tests/glue/proxy_smoke.py build-glue/asan/proxy_harness
           tests/glue/ci.sh
       - name: Cross-compile CoreELEC test package
         if: matrix.task == 'arm'

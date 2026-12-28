@@ -121,8 +121,8 @@ struct Transfer
   Socket socket;
   const std::atomic<bool>& stop;
   CURL* curl;
-  bool head;
   bool started = false;
+  size_t discarded = 0;
   std::string responseFields;
   bool Reply(long status)
   {
@@ -183,6 +183,13 @@ struct Transfer
     auto& t = *static_cast<Transfer*>(opaque);
     long status = 0;
     curl_easy_getinfo(t.curl, CURLINFO_RESPONSE_CODE, &status);
+    // Finish small redirect responses so curl provides a resolved redirect URL.
+    // Never pass their body or headers on to Kodi.
+    if (status >= 300 && status < 400 && t.discarded + size * count <= 65536)
+    {
+      t.discarded += size * count;
+      return size * count;
+    }
     if (status != 200 && status != 206)
       return 0;
     if (!t.Reply(status) || !Send(t.socket, data, size * count, t.stop))
@@ -308,7 +315,10 @@ struct PlaybackRelay::Server
   {
     if (!proxy.Enabled() || !proxy.Valid() || !SafeProxyUrl(origin, origin))
       throw std::invalid_argument("Invalid relay settings");
-    // curl is initialized by the addon before opening any sockets.
+    // Ensure libcurl's platform setup (including Winsock) has run before the listener starts.
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> init(curl_easy_init(), curl_easy_cleanup);
+    if (!init)
+      throw std::runtime_error("Unable to initialize the playback transport");
     listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -500,6 +510,7 @@ struct PlaybackRelay::Server
     }
     catch (...)
     {
+      // Release the route even if a transport allocation failed.
     }
     std::lock_guard<std::mutex> lock(mutex);
     auto& route = routes.at(request.id);
@@ -515,7 +526,7 @@ struct PlaybackRelay::Server
     auto* curl = handle.get();
     if (!curl || !headers)
       return;
-    Transfer transfer{client, stop, curl, request.head};
+    Transfer transfer{client, stop, curl};
     if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||

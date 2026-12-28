@@ -38,6 +38,7 @@ UNITS=()
 for f in "$ROOT"/src/*.cpp; do [ "${f##*/}" = addon.cpp ] || UNITS+=("$f" "$O/obj/$(basename "$f" .cpp).o"); done
 UNITS+=("$DEPS/pugixml-src/src/pugixml.cpp" "$O/obj/pugixml.o")
 for f in stream_driver kodi_stub pvr_driver pvr_stub; do UNITS+=("$HERE/$f.cpp" "$O/$f.o"); done
+if [[ ${PROXY_TEST:-0} == 1 ]]; then UNITS+=("$HERE/proxy_driver.cpp" "$O/proxy_driver.o"); fi
 # shellcheck disable=SC2016 # the inner bash expands them, once per source/output pair
 printf '%s\0' "${UNITS[@]}" | xargs -0 -n2 -P"$(nproc)" bash -c \
   'src=${*: -2:1} o=${*: -1}; set -- "${@:1:$#-2}"; "$@" -c "$src" -o "$o" || { echo "FAILED ${src##*/}"; exit 255; }' \
@@ -46,4 +47,7 @@ OBJS=()
 for f in "$O"/obj/*.o; do [ "${f##*/}" = PVRDispatcharr.o ] || OBJS+=("$f"); done
 g++ "${FLAGS[@]}" -o "$O/stream_harness" "$O/stream_driver.o" "$O/kodi_stub.o" "${OBJS[@]}" -lcurl -lpthread
 g++ "${FLAGS[@]}" -o "$O/pvr_harness" "$O/pvr_driver.o" "$O/pvr_stub.o" "$O"/obj/*.o -lcurl -lpthread
+if [[ ${PROXY_TEST:-0} == 1 ]]; then
+  g++ "${FLAGS[@]}" -o "$O/proxy_harness" "$O/proxy_driver.o" "$O/kodi_stub.o" "${OBJS[@]}" -Wl,--wrap=curl_easy_init -lcurl -lpthread
+fi
 echo "built $O/stream_harness and $O/pvr_harness"
