@@ -54,10 +54,11 @@ jobs:
           tests/glue/ci.sh
       - name: Cross-compile CoreELEC test package
         if: matrix.task == 'arm'
+        id: arm
         run: bash tools/build_proxy_arm.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: matrix.task == 'arm'
         with:
           name: CoreELEC-proxy
-          path: build-arm/*.zip
+          path: ${{ steps.arm.outputs.package }}
           if-no-files-found: error

@@ -9,10 +9,12 @@
 #include <cassert>
 #include <cerrno>
 #include <poll.h>
+#include <sys/socket.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <thread>
 
 using namespace dispatcharr;
@@ -39,6 +41,24 @@ extern "C" int __wrap_poll(pollfd* fds, nfds_t n, int timeout)
     }
   }
   return __real_poll(fds, n, timeout);
+}
+
+// Leave the first connection queued twice. Only the relay's listener thread calls accept.
+static int acceptAttempts = 0;
+extern "C" int __real_accept(int, sockaddr*, socklen_t*);
+extern "C" int __wrap_accept(int fd, sockaddr* address, socklen_t* length)
+{
+  static auto lastFailure = std::chrono::steady_clock::time_point{};
+  const auto now = std::chrono::steady_clock::now();
+  if (acceptAttempts == 1 || acceptAttempts == 2)
+    assert(now - lastFailure >= std::chrono::milliseconds(40));
+  if (++acceptAttempts <= 2)
+  {
+    lastFailure = now;
+    errno = EMFILE;
+    return -1;
+  }
+  return __real_accept(fd, address, length);
 }
 
 static std::atomic<int> pausedMinutes{0};
@@ -99,6 +119,16 @@ int main(int argc, char** argv)
       assert(std::string(reinterpret_cast<char*>(liveBytes), 4) == "4567");
       client.CloseLiveTimeshiftStream();
     }
+    assert(client.OpenLiveTimeshiftStream("gone", error));
+    const auto beforeLoss = g_notifyCount.load();
+    assert(client.ReadLiveTimeshiftStream(liveBytes, 4) == 0);
+    assert(client.ReadLiveTimeshiftStream(liveBytes, 4) == 0);
+    assert(g_notifyCount == beforeLoss + 1);
+    {
+      std::lock_guard<std::mutex> lock(g_notifyMutex);
+      assert(g_lastNotify.find("Play the channel again") != std::string::npos);
+    }
+    client.CloseLiveTimeshiftStream();
     for (const auto* channel : {"redirect", "denied"})
     {
       assert(!client.OpenLiveTimeshiftStream(channel, error));
@@ -149,6 +179,7 @@ int main(int argc, char** argv)
     std::getline(std::cin, done);
     assert(done == "stop");
     relay.Stop();
+    assert(acceptAttempts >= 3);
     assert(refused == 1);
 
     nextWaitError = EIO;

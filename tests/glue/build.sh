@@ -49,6 +49,6 @@ for f in "$O"/obj/*.o; do [ "${f##*/}" = PVRDispatcharr.o ] || OBJS+=("$f"); don
 g++ "${FLAGS[@]}" -o "$O/stream_harness" "$O/stream_driver.o" "$O/kodi_stub.o" "${OBJS[@]}" -lcurl -lpthread
 g++ "${FLAGS[@]}" -o "$O/pvr_harness" "$O/pvr_driver.o" "$O/pvr_stub.o" "$O"/obj/*.o -lcurl -lpthread
 if [[ ${PROXY_TEST:-0} == 1 ]]; then
-  g++ "${FLAGS[@]}" -o "$O/proxy_harness" "$O/proxy_driver.o" "$O/kodi_stub.o" "${OBJS[@]}" -Wl,--wrap=curl_easy_init,--wrap=poll -lcurl -lpthread
+  g++ "${FLAGS[@]}" -o "$O/proxy_harness" "$O/proxy_driver.o" "$O/kodi_stub.o" "${OBJS[@]}" -Wl,--wrap=curl_easy_init,--wrap=poll,--wrap=accept -lcurl -lpthread
 fi
 echo "built $O/stream_harness and $O/pvr_harness"

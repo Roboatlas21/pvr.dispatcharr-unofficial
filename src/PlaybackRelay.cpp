@@ -542,7 +542,11 @@ struct PlaybackRelay::Server
 #endif
       const auto client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
       if (client == CURL_SOCKET_BAD)
+      {
+        // A queued connection keeps the listener readable even when accept runs out of descriptors.
+        std::this_thread::sleep_for(50ms);
         continue;
+      }
       jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
                                 [](auto& j) { return j.wait_for(0ms) == std::future_status::ready; }),
                  jobs.end());

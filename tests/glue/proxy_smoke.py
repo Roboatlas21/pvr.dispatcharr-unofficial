@@ -20,6 +20,7 @@ SECRET = "proxy-test-canary"
 DATA = b"0123456789"
 PROGRAMME = bytes(range(251)) * 65536
 programme_sent = threading.Event()
+buffer_lost = threading.Event()
 TOKEN = "buffer_canary-12"
 ETAG = '"revision-1"'
 GROWN_ETAG = '"revision-2"'
@@ -91,8 +92,12 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         else:
             self.check(params["viewer_id"] == viewers[channel] and params["access_token"] == TOKEN, "plugin tokens")
             if action == "get_live_manifest":
-                self.check(channel in ("fallback", "redirect", "denied"), "unexpected action fallback")
-                result = self.manifest(channel)
+                if channel == "gone":
+                    self.check(buffer_lost.is_set(), "premature buffer loss")
+                    result = {"status": "error", "fatal": True, "message": "buffer replaced"}
+                else:
+                    self.check(channel in ("fallback", "redirect", "denied"), "unexpected action fallback")
+                    result = self.manifest(channel)
             elif action == "stop_buffer":
                 stopped.append(channel)
             else:
@@ -122,6 +127,13 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 return self.reply(302, Location=redirect)
             if channel == "denied":
                 return self.reply(403)
+            if channel == "gone":
+                # The first segment disappears. The manifest route now fails too, so the action confirms the loss.
+                if name.startswith("seg_"):
+                    buffer_lost.set()
+                if buffer_lost.is_set():
+                    self.check(name != "live.m3u8", "probed the playlist of a lost buffer")
+                    return self.reply(403)
             if name == "manifest.json":
                 if self.headers.get("If-None-Match") == GROWN_ETAG:
                     conditional.append(channel)
@@ -311,7 +323,9 @@ def run():
             print(log)
         assert proc.returncode == 0
     assert not blocked and not errors, (blocked, errors)
-    assert stopped == ["test", "fallback", "redirect", "denied", "escape", "unsafe"]
+    assert stopped == ["test", "fallback", "gone", "redirect", "denied", "escape", "unsafe"]
+    assert buffer_lost.is_set()
+    print("Verified listener retry delay and a single restart notice for a lost buffer without a playlist probe.")
     assert "test" in conditional
     for channel in ("test", "fallback", "redirect", "denied"):
         assert f"/timeshift/{channel}/live.m3u8" in hits
