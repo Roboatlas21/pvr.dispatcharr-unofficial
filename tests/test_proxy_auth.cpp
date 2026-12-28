@@ -53,6 +53,27 @@ TEST_CASE("Timeshift binds the plugin token to the selected channel on the confi
     CHECK(BuildProxiedTimeshiftBaseUrl(origin, "a", "token", bad).empty());
 }
 
+TEST_CASE("Connection options suppress Range in either order without weakening request validation", "[proxy]")
+{
+  const std::string host = "127.0.0.1:45678";
+  const std::string base = "GET /" + std::string(32, 'a') + " HTTP/1.1\r\nHost: " + host + "\r\n";
+  const std::string range = "Range: bytes=3-6\r\n";
+  const std::string local = "Connection: keep-alive\r\ncOnNeCtIoN: foo,\t RaNgE ,bar\r\n";
+  relay::Request req;
+  for (const auto& fields : {range + local, local + range})
+  {
+    REQUIRE(relay::ParseRequest(base + fields + "\r\n", host, req));
+    CHECK(req.range.empty());
+  }
+  REQUIRE(relay::ParseRequest(base + "Connection: Accept-Ranges, X-Range\r\n" + range + "\r\n", host, req));
+  CHECK(req.range == "3-6");
+  CHECK_FALSE(relay::ParseRequest(base + range + local + range + "\r\n", host, req));
+  CHECK_FALSE(relay::ParseRequest(base + range + "Connection : Range\r\n\r\n", host, req));
+  CHECK_FALSE(relay::ParseRequest(base + "Connection: Host\r\nHost: other.example\r\n\r\n", host, req));
+  CHECK_FALSE(
+      relay::ParseRequest(base + "Connection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\n\r\n", host, req));
+}
+
 TEST_CASE("Loopback relay accepts only a registered id shape, exact Host and one range", "[proxy]")
 {
   const std::string host = "127.0.0.1:45678";

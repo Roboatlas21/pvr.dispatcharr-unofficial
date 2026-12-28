@@ -157,7 +157,9 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if path.endswith("/redirect"):
             return self.reply(200) if self.command == "HEAD" else self.reply(302, Location=redirect)
         if path.endswith("/hop"):
-            return self.reply(302, b"discard", Location="/proxy/ts/stream/test")
+            return self.reply(
+                302, b"discard", Location="/proxy/ts/stream/test", Connection="Content-Type, Content-Length"
+            )
         if path.endswith("/cache/"):
             return self.reply(200, b"image", Content_Type="image/png")
         if path.startswith("/api/channels/recordings/"):
@@ -171,6 +173,24 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 self.reply(200, PROGRAMME, Content_Type="video/mp2t")
                 programme_sent.set()
                 return
+        if path == "/proxy/ts/stream/test" and self.headers.get("Range") == "bytes=2-5":
+            # The first Connection line removes a previous field and a later one.
+            # An option beyond the normal metadata length limit still applies.
+            self.send_response(206)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close, aCcEpT-RaNgEs,\tContent-Type")
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Content-Length", "4")
+            self.send_header("cOnNeCtIoN", "x-ignored," * 30 + " CONTENT-LENGTH")
+            self.send_header("Content-Range", "bytes 2-5/10")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(DATA[2:6])
+            return
+        if path == "/proxy/ts/stream/test" and self.headers.get("Range") == "bytes=11-":
+            return self.reply(
+                416, b"outside range", Content_Range="bytes */10", Connection="Content-Range, Content-Length"
+            )
         if "Range" in self.headers:
             first, last = self.headers["Range"].split("=")[1].split("-")
             start, end = int(first), min(int(last or 9), 9)
@@ -184,7 +204,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_POST = do_GET
 
 
-def request(url, method="GET", **headers):
+def request(url, method="GET", *, expected_headers=None, **headers):
     parsed = urlsplit(url)
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=8)
     try:
@@ -193,6 +213,8 @@ def request(url, method="GET", **headers):
         data = resp.read()
         assert SECRET not in str(resp.headers) and SECRET.encode() not in data
         assert not resp.getheader("Location")
+        for name, expected in (expected_headers or {}).items():
+            assert resp.getheader(name) == expected, (name, resp.getheader(name))
         if resp.status == 416:
             assert resp.getheader("Content-Length") == ("13" if method == "HEAD" else "0")
         return resp.status, data, resp.getheader("Content-Range")
@@ -240,13 +262,28 @@ def run():
             live, redirect, hop, archive, logo = urls
             assert "archive" not in archive
             assert request(live, Authorization="unused")[:2] == (200, DATA)
+            # A nominated Range must not reach the TLS server. The relay still adds its own proxy credential.
+            assert request(live, Range="bytes=3-6", Connection="keep-alive, rAnGe, X-Dispatcharr-Proxy")[:2] == (
+                200,
+                DATA,
+            )
+            hidden = {"Accept-Ranges": None, "Content-Type": None, "Content-Length": None, "Connection": "close"}
+            for method in ("GET", "HEAD"):
+                result = request(live, method, Range="bytes=2-5", expected_headers=hidden)
+                assert result == (206, b"2345" if method == "GET" else b"", "bytes 2-5/10")
+            assert request(live, Range="bytes=11-") == (416, b"", None)
             pause_open_get(archive)
             assert request(archive, Range="bytes=3-6") == (206, b"3456", "bytes 3-6/10")
             assert request(archive, Range="bytes=11-") == (416, b"", "bytes */10")
             assert request(archive, "HEAD", Range="bytes=11-") == (416, b"", "bytes */10")
             assert request(redirect, "HEAD")[0] == 200
             assert request(redirect)[0] == 502
-            assert request(hop)[:2] == (200, DATA)
+            # Options on a redirect apply to that response alone.
+            assert request(hop, expected_headers={"Content-Type": "video/mp2t", "Content-Length": "10"})[:2] == (
+                200,
+                DATA,
+            )
+            print("Verified Connection filtering on requests, GET, HEAD, 416 and redirects.")
             assert request(logo)[:2] == (200, b"image")
             assert request(live, "POST")[0] == 404
             assert request(live, Host="other.example")[0] == 404

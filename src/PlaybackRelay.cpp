@@ -41,6 +41,23 @@ std::string Trim(const std::string& text)
   return start == std::string::npos ? "" : text.substr(start, text.find_last_not_of(" \t") - start + 1);
 }
 
+// Connection can occur more than once and can name fields that arrived earlier.
+// Consume each list immediately, retaining only decisions about fields we forward.
+template <typename Visit> void VisitConnectionOptions(const std::string& value, Visit visit)
+{
+  size_t start = 0;
+  while (start < value.size())
+  {
+    const auto end = value.find(',', start);
+    const auto option = Trim(value.substr(start, end - start));
+    if (!option.empty())
+      visit(ToLower(option));
+    if (end == std::string::npos)
+      break;
+    start = end + 1;
+  }
+}
+
 bool SingleRange(const std::string& range)
 {
   const auto dash = range.find('-');
@@ -159,8 +176,15 @@ struct Transfer
   const CatchupPause& pause;
   bool started = false;
   size_t discarded = 0;
-  std::string responseFields;
-  std::string contentLength;
+  // Only these bounded, validated fields can be sent to the player. Removing a
+  // key discards any saved value and prevents a later header from restoring it.
+  std::map<std::string, std::string> responseFields;
+
+  void BeginResponse()
+  {
+    responseFields = {{"accept-ranges", {}}, {"content-length", {}}, {"content-range", {}}, {"content-type", {}}};
+  }
+
   bool Reply(long status)
   {
     if (started)
@@ -173,9 +197,15 @@ struct Transfer
                         "\r\nConnection: close\r\nCache-Control: no-store\r\n";
     if (status == 200 || status == 206 || status == 416)
     {
-      reply += responseFields;
-      // A range error keeps Content-Range, but the upstream error body never reaches Kodi.
-      reply += (status == 416 && !head) ? "Content-Length: 0\r\n" : contentLength;
+      const bool emptyRangeError = status == 416 && !head;
+      for (const auto& [name, value] : responseFields)
+      {
+        if (!value.empty() && !(emptyRangeError && name == "content-length"))
+          reply += name + ": " + value + "\r\n";
+      }
+      // This length describes our own empty response, independent of the upstream body.
+      if (emptyRangeError)
+        reply += "Content-Length: 0\r\n";
     }
     reply += "\r\n";
     return Send(socket, reply.data(), reply.size(), stop);
@@ -191,30 +221,40 @@ struct Transfer
     std::string line(data, len);
     if (line.rfind("HTTP/", 0) == 0)
     {
-      t.responseFields.clear();
-      t.contentLength.clear();
-    }
-    if (len < 3 || len > 256 || line.substr(len - 2) != "\r\n")
+      t.BeginResponse();
       return len;
-    line.resize(len - 2);
+    }
+    if (line.empty() || line.back() != '\n')
+      return len;
+    line.pop_back();
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
     const auto pos = line.find(':');
     if (pos == std::string::npos)
       return len;
-    auto name = ToLower(line.substr(0, pos));
-    auto value = Trim(line.substr(pos + 1));
-    if (value.empty() || t.responseFields.size() > 1024)
+    const auto name = ToLower(line.substr(0, pos));
+    // Process the entire Connection list even when it exceeds the metadata length cap.
+    if (Trim(name) == "connection")
+    {
+      VisitConnectionOptions(line.substr(pos + 1), [&](const std::string& option) { t.responseFields.erase(option); });
       return len;
-    if (name == "content-length" && value.find_first_not_of("0123456789") == std::string::npos)
-      t.contentLength = "Content-Length: " + value + "\r\n";
-    else if ((name == "accept-ranges" && value == "bytes") ||
-             (name == "content-range" && value.rfind("bytes ", 0) == 0 &&
-              value.find_first_not_of("0123456789-/*", 6) == std::string::npos) ||
-             (name == "content-type" &&
-              value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-+.") ==
-                  std::string::npos &&
-              (value.rfind("video/", 0) == 0 || value.rfind("audio/", 0) == 0 || value.rfind("image/", 0) == 0 ||
-               value == "application/octet-stream")))
-      t.responseFields += name + ": " + value + "\r\n";
+    }
+    auto field = t.responseFields.find(name);
+    if (field == t.responseFields.end() || len > 256)
+      return len;
+    const auto value = Trim(line.substr(pos + 1));
+    if (value.empty())
+      return len;
+    if ((name == "content-length" && value.find_first_not_of("0123456789") == std::string::npos) ||
+        (name == "accept-ranges" && value == "bytes") ||
+        (name == "content-range" && value.rfind("bytes ", 0) == 0 &&
+         value.find_first_not_of("0123456789-/*", 6) == std::string::npos) ||
+        (name == "content-type" &&
+         value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-+.") ==
+             std::string::npos &&
+         (value.rfind("video/", 0) == 0 || value.rfind("audio/", 0) == 0 || value.rfind("image/", 0) == 0 ||
+          value == "application/octet-stream")))
+      field->second = value;
     return len;
   }
   catch (...)
@@ -306,13 +346,15 @@ bool relay::ParseRequest(const std::string& message, const std::string& host, Re
   if (request.id.find_first_not_of("0123456789abcdef") != std::string::npos)
     return false;
   bool haveHost = false;
+  bool localRange = false;
   for (size_t p = end + 2; p < message.size() - 2;)
   {
     const auto next = message.find("\r\n", p);
     const auto line = message.substr(p, next - p);
     p = next + 2;
     const auto colon = line.find(':');
-    if (colon == std::string::npos || line.find_first_of("\r\n") != std::string::npos)
+    if (colon == std::string::npos || colon == 0 || line.find_first_of(" \t") < colon ||
+        line.find_first_of("\r\n") != std::string::npos)
       return false;
     const auto name = ToLower(line.substr(0, colon));
     const auto value = Trim(line.substr(colon + 1));
@@ -324,6 +366,8 @@ bool relay::ParseRequest(const std::string& message, const std::string& host, Re
     }
     if (name == "origin" || name == "transfer-encoding" || (name == "content-length" && value != "0"))
       return false;
+    if (name == "connection")
+      VisitConnectionOptions(value, [&](const std::string& option) { localRange = localRange || option == "range"; });
     if (name == "range")
     {
       if (!request.range.empty() || value.rfind("bytes=", 0) != 0 || !SingleRange(value.substr(6)))
@@ -331,6 +375,9 @@ bool relay::ParseRequest(const std::string& message, const std::string& host, Re
       request.range = value.substr(6);
     }
   }
+  // Keep Host, framing and duplicate checks independent of the forwarding decision.
+  if (localRange)
+    request.range.clear();
   return haveHost;
 }
 
@@ -623,7 +670,6 @@ struct PlaybackRelay::Server
       if (!SafeProxyUrl(url, origin) || curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) != CURLE_OK)
         break;
       transfer.responseFields.clear();
-      transfer.contentLength.clear();
       auto res = curl_easy_perform(curl);
       if (transfer.started || stop)
         return;
