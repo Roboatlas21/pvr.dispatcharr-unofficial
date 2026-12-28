@@ -111,7 +111,7 @@ def test_src_shows_no_localized_string_of_its_own():
     assert not users, f"src/ reads localized strings in {users}; extend test_every_strings_po_entry_is_used..."
 
 
-_CREDENTIAL_ID = re.compile(r"password|api_key|token|secret")
+_CREDENTIAL_ID = re.compile(r"password|api_key|token|secret|proxy_header_value")
 
 
 def test_every_visible_credential_setting_is_masked():

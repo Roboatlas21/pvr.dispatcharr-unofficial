@@ -8,7 +8,7 @@ std::vector<uint8_t> BuildMaskedControlFrame(uint8_t opcode, const std::vector<u
 {
   std::vector<uint8_t> frame;
   frame.push_back(0x80 | opcode); // FIN + opcode
-  size_t len = payload.size();
+  std::size_t len = payload.size();
   if (len <= 125)
   {
     frame.push_back(0x80 | static_cast<uint8_t>(len)); // MASK bit set
@@ -20,7 +20,7 @@ std::vector<uint8_t> BuildMaskedControlFrame(uint8_t opcode, const std::vector<u
     frame.push_back(static_cast<uint8_t>(len & 0xFF));
   }
   frame.insert(frame.end(), maskKey, maskKey + 4);
-  for (size_t i = 0; i < len; ++i)
+  for (std::size_t i = 0; i < len; ++i)
     frame.push_back(payload[i] ^ maskKey[i % 4]);
   return frame;
 }

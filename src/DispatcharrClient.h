@@ -15,6 +15,7 @@
 // truncated-page guard in FetchList() is defence in depth.
 
 #include "ApiKeyRecovery.h"
+#include "ProxyAuth.h"
 #include "ApiKeyRefusal.h"
 #include "CatchUpUtil.h"
 #include "CatchupSessionCache.h"
@@ -64,6 +65,7 @@ struct Config
   // one is only generated when the account has none; see PVRDispatcharr's
   // constructor.
   std::string apiKey;
+  ProxyAuth proxy;
 };
 
 // Thin, synchronous REST client. Callers (PVRDispatcharr) are responsible
@@ -74,6 +76,14 @@ class DispatcharrClient
 public:
   explicit DispatcharrClient(Config config);
   ~DispatcharrClient();
+  const ProxyAuth& Proxy() const
+  {
+    return m_config.proxy;
+  }
+  std::string ProxyOrigin() const
+  {
+    return BaseUrl();
+  }
 
   // Logs in with username/password and stores the JWT pair. Safe to call
   // repeatedly; it is a no-op if a still-valid token is already held.

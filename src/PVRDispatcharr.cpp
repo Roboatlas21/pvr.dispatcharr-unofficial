@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "PVRDispatcharr.h"
 
 #include "AuthBackoff.h"
@@ -188,6 +189,8 @@ dispatcharr::Config PVRDispatcharr::LoadConfigFromSettings() const
   config.password = kodi::addon::GetSettingString("password", "");
   config.verifySsl = kodi::addon::GetSettingBoolean("verify_ssl", true);
   config.timeoutSeconds = kodi::addon::GetSettingInt("timeout", 30);
+  config.proxy.name = kodi::addon::GetSettingString("proxy_header_name", "");
+  config.proxy.value = kodi::addon::GetSettingString("proxy_header_value", "");
   config.apiKey = kodi::addon::GetSettingString("api_key", "");
   return config;
 }
@@ -624,6 +627,7 @@ static bool RestartSettingsDiffer(const dispatcharr::Config& applied, const disp
 {
   return applied.host != now.host || applied.port != now.port || applied.useHttps != now.useHttps ||
          applied.username != now.username || applied.password != now.password || applied.verifySsl != now.verifySsl ||
+         applied.proxy.name != now.proxy.name || applied.proxy.value != now.proxy.value ||
          applied.timeoutSeconds != now.timeoutSeconds || appliedRealtime != nowRealtime;
 }
 
@@ -968,6 +972,29 @@ PVRDispatcharr::PVRDispatcharr(const kodi::addon::IInstanceInfo& instance)
 
 void PVRDispatcharr::Initialise()
 {
+  // Persist the origin before the first network operation. An edit to Host or
+  // Port must never repurpose a credential saved for the previous server.
+  constexpr const char* binding = "proxy_origin.txt";
+  const auto path = kodi::addon::GetUserPath(binding);
+  const auto& proxy = m_client.Proxy();
+  if (proxy.Enabled())
+  {
+    const auto origin = m_client.ProxyOrigin();
+    std::string owner;
+    // Use addon state rather than a settings write during instance creation.
+    // In Kodi 22 a synchronous settings delivery can deadlock construction.
+    const bool alreadyBound = kodi::vfs::FileExists(path, false);
+    if ((!alreadyBound && !SaveStateFile(binding, origin)) || !ReadStateFile(path, owner) || owner != origin)
+    {
+      kodi::QueueNotification(QUEUE_ERROR, "",
+                              "Check reverse proxy header, verified HTTPS and server. To change servers, clear both "
+                              "proxy settings and restart first.");
+      throw std::invalid_argument("Invalid or mismatched reverse proxy settings");
+    }
+  }
+  else if (kodi::vfs::FileExists(path, false))
+    kodi::vfs::DeleteFile(path);
+
   // Before the first request, so the startup login is observed too.
   m_client.SetConnectionObserver([this](dispatcharr::ConnectionReport report) { OnConnectionObserved(report); });
   m_channelRefreshHours = kodi::addon::GetSettingInt("channel_refresh_hours", 12);
@@ -1729,7 +1756,7 @@ ADDON_STATUS PVRDispatcharr::OnAddonSettingChanged(const std::string& settingNam
   }
   else if (settingName == "host" || settingName == "port" || settingName == "use_https" || settingName == "username" ||
            settingName == "password" || settingName == "verify_ssl" || settingName == "timeout" ||
-           settingName == "api_key")
+           settingName == "proxy_header_name" || settingName == "proxy_header_value" || settingName == "api_key")
   {
     // Baked into DispatcharrClient's Config at construction (see
     // LoadConfigFromSettings()) -- changing the connection this addon
@@ -1756,6 +1783,10 @@ ADDON_STATUS PVRDispatcharr::OnAddonSettingChanged(const std::string& settingNam
       changed = StoreIfChanged(m_lastAppliedConfig.verifySsl, settingValue.GetBoolean());
     else if (settingName == "timeout")
       changed = StoreIfChanged(m_lastAppliedConfig.timeoutSeconds, settingValue.GetInt());
+    else if (settingName == "proxy_header_name")
+      changed = StoreIfChanged(m_lastAppliedConfig.proxy.name, settingValue.GetString());
+    else if (settingName == "proxy_header_value")
+      changed = StoreIfChanged(m_lastAppliedConfig.proxy.value, settingValue.GetString());
     else if (settingName == "api_key")
     {
       std::string value = settingValue.GetString();
@@ -2527,7 +2558,8 @@ void PVRDispatcharr::StartRealtimeUpdateThread()
                     WebSocketClient ws;
                     ws.SetStopCheck([&shouldStop]() { return shouldStop(); });
                     std::string pathAndQuery = "/ws/?token=" + token;
-                    if (ws.Connect(host, port, useHttps, pathAndQuery, verifySsl, timeoutSeconds, error))
+                    if (ws.Connect(host, port, useHttps, pathAndQuery, verifySsl, timeoutSeconds, error,
+                                   m_client.Proxy()))
                     {
                       // Fix for a real, confirmed bug found via a project-wide
                       // review (a 26th-pass audit), not itself independently

@@ -181,9 +181,14 @@ int WebSocketClient::ReadExact(uint8_t* out, size_t len, std::chrono::steady_clo
 }
 
 bool WebSocketClient::Connect(const std::string& host, int port, bool useTls, const std::string& pathAndQuery,
-                              bool verifySsl, int connectTimeoutSeconds, std::string& error)
+                              bool verifySsl, int connectTimeoutSeconds, std::string& error, const ProxyAuth& proxy)
 {
   Close();
+  if (proxy.Enabled() && (!useTls || !verifySsl || !proxy.Valid()))
+  {
+    error = "Invalid proxy settings for WebSocket upgrade";
+    return false;
+  }
 
   if (Stopping())
   {
@@ -288,7 +293,7 @@ bool WebSocketClient::Connect(const std::string& host, int port, bool useTls, co
   // dispatcharr::BuildWebSocketHandshakeRequest() (WebSocketHandshake.h,
   // alongside IsWebSocketHandshakeAccepted()) so it's unit-testable
   // standalone -- see that function's own comment.
-  std::string request = BuildWebSocketHandshakeRequest(pathAndQuery, host, port, key);
+  std::string request = BuildWebSocketHandshakeRequest(pathAndQuery, host, port, key, proxy.Header());
 
   if (!SendAll(reinterpret_cast<const uint8_t*>(request.data()), request.size(), connectTimeoutSeconds, error))
   {
@@ -374,7 +379,8 @@ bool WebSocketClient::Connect(const std::string& host, int port, bool useTls, co
     // (a proxy) that never read this connection's key, so don't send the user
     // chasing credentials for it. The response goes through SanitizeServerErrorBody() because it is whatever answered
     // on the port, and this error reaches kodi.log: raw, it could carry control characters and escape sequences.
-    const std::string shownResponse = SanitizeServerErrorBody(headerText, 200);
+    const std::string shownResponse =
+        proxy.Enabled() ? "omitted in proxy mode" : SanitizeServerErrorBody(headerText, 200);
     error = IsWebSocketHandshakeAccepted(headerText)
                 ? "The WebSocket upgrade was answered, but not with the Sec-WebSocket-Accept value this connection's "
                   "key requires -- something between this addon and Dispatcharr is answering for it (response: " +

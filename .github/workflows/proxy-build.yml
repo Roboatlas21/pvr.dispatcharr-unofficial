@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.task == 'arm' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Prepare dependencies
@@ -40,7 +40,7 @@ jobs:
         if: matrix.task == 'unit'
         run: |
           pip install --break-system-packages -r dispatcharr-plugin/requirements-dev.txt
-          python3 -m pytest -q
+          python3 -m pytest -n auto -q
           cmake --build build-tests -j 4
           build-tests/pvr_dispatcharr_tests
       - name: Run integration tests
@@ -51,7 +51,7 @@ jobs:
       - name: Cross-compile CoreELEC test package
         if: matrix.task == 'arm'
         run: bash tools/build_proxy_arm.sh
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: matrix.task == 'arm'
         with:
           name: CoreELEC-proxy
