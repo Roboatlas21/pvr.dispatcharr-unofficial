@@ -1,6 +1,9 @@
 #include "PluginUrlUtil.h"
 
+#include "ProxyAuth.h"
 #include "StringUtil.h"
+
+#include <algorithm>
 
 namespace dispatcharr
 {
@@ -26,6 +29,20 @@ bool IsValidTimeshiftPort(int port)
 std::string BuildTimeshiftSegmentBaseUrl(const std::string& host, int httpPort, const std::string& segmentRoutePrefix)
 {
   return "http://" + FormatHostForUrl(host) + ":" + std::to_string(httpPort) + segmentRoutePrefix;
+}
+
+std::string BuildProxiedTimeshiftBaseUrl(const std::string& origin, const std::string& channelUuid,
+                                         const std::string& accessToken, const std::string& routePrefix)
+{
+  const auto safePart = [](const std::string& value)
+  {
+    return !value.empty() && std::all_of(value.begin(), value.end(),
+                                         [](unsigned char ch) { return IsAsciiAlnum(ch) || ch == '-' || ch == '_'; });
+  };
+  if (!safePart(channelUuid) || !safePart(accessToken) || !SafeProxyUrl(origin, origin) ||
+      origin.find_first_of("/?", 8) != std::string::npos || routePrefix != "/" + channelUuid + "/")
+    return {};
+  return origin + "/timeshift/" + channelUuid + "/";
 }
 
 std::string BuildTimeshiftSegmentUrl(const std::string& segmentBaseUrl, const std::string& filename,

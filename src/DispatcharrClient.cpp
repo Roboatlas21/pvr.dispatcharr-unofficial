@@ -119,6 +119,8 @@ constexpr const char* kApiKeyListPath = "/api/accounts/api-keys/";
 // (apps/plugins/api_urls.py) that the generic run endpoint takes the
 // plugin key as a URL segment, not a request body field.
 constexpr const char* kTimeshiftPluginRunPath = "/api/plugins/plugins/timeshift_buffer/run/";
+constexpr const char* kTimeshiftProxyError =
+    "Can't reach the timeshift buffer. Check the authenticated /timeshift/ route on the HTTPS proxy.";
 // Same mechanism, this addon's other companion plugin (see
 // dispatcharr-plugin/recording_edl/ in this repo).
 constexpr const char* kRecordingEdlPluginRunPath = "/api/plugins/plugins/recording_edl/run/";
@@ -1537,13 +1539,27 @@ bool DispatcharrClient::CallTimeshiftPluginAction(const std::string& action, con
   // three values again; without them the cold start polls the action, as before.
   std::string routePrefix, routeName;
   const bool routeNamed = ReadStartAnswerManifestRoute(result, routePrefix, routeName);
+  // Older versions give us the route on the first manifest instead. In either case the plugin
+  // cannot choose the proxy origin, its port or a different channel's directory.
+  std::string proxyBase;
+  if (Proxy().Enabled())
+  {
+    proxyBase = BuildProxiedTimeshiftBaseUrl(BaseUrl(), channelUuid, accessToken,
+                                             routeNamed ? routePrefix : "/" + channelUuid + "/");
+    if (proxyBase.empty())
+    {
+      error = "Invalid timeshift buffer route or access token for the HTTPS proxy.";
+      return false;
+    }
+  }
   {
     std::lock_guard<std::mutex> stateLock(m_liveStateMutex);
     if (!accessToken.empty())
       m_liveTimeshiftStream.accessToken = accessToken;
     if (routeNamed)
     {
-      m_liveTimeshiftStream.segmentBaseUrl = BuildTimeshiftSegmentBaseUrl(m_config.host, httpPort, routePrefix);
+      m_liveTimeshiftStream.segmentBaseUrl =
+          Proxy().Enabled() ? std::move(proxyBase) : BuildTimeshiftSegmentBaseUrl(m_config.host, httpPort, routePrefix);
       m_liveTimeshiftStream.fileServerPort = httpPort;
       m_liveTimeshiftStream.manifestRouteName = std::move(routeName);
     }
@@ -2801,19 +2817,29 @@ DispatcharrClient::HeadResult DispatcharrClient::Head(const std::string& url, lo
   return result;
 }
 
+std::string DispatcharrClient::LiveTimeshiftProbeUrlLocked() const
+{
+  const auto& live = m_liveTimeshiftStream;
+  if (!Proxy().Enabled() || live.segmentBaseUrl.empty())
+    return live.segmentBaseUrl;
+  // A 404 on a bare prefix proves nothing behind a proxy. Probe the authenticated playlist.
+  return BuildTimeshiftSegmentUrl(live.segmentBaseUrl, "live.m3u8", live.accessToken, live.viewerId, false);
+}
+
 bool DispatcharrClient::ProbeTimeshiftFileServer(const std::string& url)
 {
-  // Headers only: a reachable file server answers 404 to the bare channel prefix and the body is of no interest.
+  // Direct connections only need to prove that the plugin port is listening.
   // The short bound, like the other calls a viewer is made to wait for (RequestTimeout.h): a port nothing answers on
   // must not cost the whole configured timeout.
   const HeadResult head = Head(url, ShortRequestTimeoutMs());
   if (!head.started)
-    return true;
+    return !Proxy().Enabled();
   const CURLcode res = static_cast<CURLcode>(head.curlCode);
   const long httpCode = head.httpCode;
   if (res == CURLE_ABORTED_BY_CALLBACK)
     return true;
-  const bool reachable = IsTimeshiftFileServerReachable(res == CURLE_OK, httpCode);
+  const bool reachable = Proxy().Enabled() ? (res == CURLE_OK && httpCode == 200)
+                                           : IsTimeshiftFileServerReachable(res == CURLE_OK, httpCode);
   kodi::Log(reachable ? ADDON_LOG_DEBUG : ADDON_LOG_WARNING,
             "pvr.dispatcharr-unofficial: ProbeTimeshiftFileServer: curlResult=%d (%s) httpCode=%ld -> %s",
             static_cast<int>(res), curl_easy_strerror(res), httpCode, reachable ? "reachable" : "unreachable");
@@ -4847,9 +4873,16 @@ bool DispatcharrClient::RefreshLiveManifest(bool force, std::string& error, bool
   std::string routeName = FieldOr<std::string>(result, "manifest_route_name", "");
   if (!IsValidManifestRouteName(routeName))
     routeName.clear();
-  // The URL assembly itself lives in dispatcharr::BuildTimeshiftSegmentBaseUrl() (PluginUrlUtil.h) so it's
-  // unit-testable standalone.
-  std::string newSegmentBaseUrl = BuildTimeshiftSegmentBaseUrl(m_config.host, httpPort, routePrefix);
+  std::string newSegmentBaseUrl = Proxy().Enabled()
+                                      ? BuildProxiedTimeshiftBaseUrl(BaseUrl(), channelUuid, accessToken, routePrefix)
+                                      : BuildTimeshiftSegmentBaseUrl(m_config.host, httpPort, routePrefix);
+  if (newSegmentBaseUrl.empty())
+  {
+    error = "Invalid timeshift manifest route for the HTTPS proxy.";
+    if (fatalOut)
+      *fatalOut = true;
+    return false;
+  }
 
   std::lock_guard<std::mutex> stateLock(m_liveStateMutex);
   if (!m_liveTimeshiftStream.open || m_liveSession != session)
@@ -4926,7 +4959,6 @@ bool DispatcharrClient::FetchLiveManifestRoute(const std::string& url, const std
     return false;
   std::string body, etag;
   BoundedStringSink sink{&body, kMaxJsonResponseBytes};
-  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, BoundedWriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, EtagHeaderCallback);
@@ -4936,10 +4968,10 @@ bool DispatcharrClient::FetchLiveManifestRoute(const std::string& url, const std
   // break into the request.
   CurlHeaderList headers;
   if (!ifNoneMatch.empty())
-  {
     headers.Append(("If-None-Match: " + ifNoneMatch).c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
-  }
+  // Keep the plugin token and proxy header on this route. Curl never follows a file-server redirect.
+  if (!headers.Install(curl, Proxy(), url, BaseUrl()))
+    return false;
   // Its own bound, no longer than the short one (kManifestRouteTimeout): the action after a failed attempt gets its
   // full bound on top.
   const long timeoutMs = std::min<long>(
@@ -4985,11 +5017,6 @@ void DispatcharrClient::AbandonLiveTimeshiftOpen(const std::string& channelUuid,
 
 bool DispatcharrClient::OpenLiveTimeshiftStream(const std::string& channelUuid, std::string& error)
 {
-  if (Proxy().Enabled())
-  {
-    error = "Server-side timeshift uses a separate HTTP port. Select Off or Local for reverse proxy playback.";
-    return false;
-  }
   // A defensive gap found via a project-wide review: if Open() were ever
   // called again while a stream was already open (no live reproduction;
   // Kodi's own calling convention is assumed, not verified, to always
@@ -5248,8 +5275,8 @@ bool DispatcharrClient::OpenLiveTimeshiftStream(const std::string& channelUuid, 
     return false;
   }
 
-  // The buffer is running, but the segments are read from the plugin's file server on another port, which has to be
-  // published by the container and match the plugin's `http_port` setting. When it is not reachable every segment read
+  // Check the file server via the proxy mount or, in direct mode, the plugin's own port.
+  // When it is not reachable every segment read
   // fails until Kodi gives the stream up (a spinner for about 30 s, then the channel exits, with nothing saying why),
   // so ask once now and say so. Not when the manifest came from the file server's own manifest route at that same
   // address (timeshift_buffer 0.8.19 and later): it has just answered (ShouldProbeTimeshiftFileServerOnOpen()). When
@@ -5260,13 +5287,15 @@ bool DispatcharrClient::OpenLiveTimeshiftStream(const std::string& channelUuid, 
     bool probe = false;
     {
       std::lock_guard<std::mutex> stateLock(m_liveStateMutex);
-      probeUrl = m_liveTimeshiftStream.segmentBaseUrl;
+      probe = ShouldProbeTimeshiftFileServerOnOpen(m_liveTimeshiftStream.segmentBaseUrl,
+                                                   m_liveTimeshiftStream.routeAnsweredBaseUrl);
+      if (probe)
+        probeUrl = LiveTimeshiftProbeUrlLocked();
       probePort = m_liveTimeshiftStream.fileServerPort;
-      probe = ShouldProbeTimeshiftFileServerOnOpen(probeUrl, m_liveTimeshiftStream.routeAnsweredBaseUrl);
     }
     if (probe && !ProbeTimeshiftFileServer(probeUrl))
     {
-      error = BuildTimeshiftFileServerUnreachableMessage(probePort);
+      error = Proxy().Enabled() ? kTimeshiftProxyError : BuildTimeshiftFileServerUnreachableMessage(probePort);
       kodi::Log(ADDON_LOG_ERROR, "pvr.dispatcharr-unofficial: OpenLiveTimeshiftStream: %s", error.c_str());
       kodi::QueueNotification(QUEUE_ERROR, "", error);
       // Same cleanup as a cold start that never produced a manifest: the viewer registered above must not keep the
@@ -5400,7 +5429,7 @@ int DispatcharrClient::HandleLiveTimeshiftSegmentFetchFailure()
       if (m_liveSession == session)
       {
         m_liveTimeshiftStream.fatal = true;
-        probeUrl = m_liveTimeshiftStream.segmentBaseUrl;
+        probeUrl = LiveTimeshiftProbeUrlLocked();
         probePort = m_liveTimeshiftStream.fileServerPort;
       }
     }
@@ -5414,8 +5443,11 @@ int DispatcharrClient::HandleLiveTimeshiftSegmentFetchFailure()
         if (m_liveSession == session)
           m_liveTimeshiftStream.fatalNotified = true;
       }
-      kodi::QueueNotification(QUEUE_ERROR, "",
-                              BuildLiveFileServerLostMessage(probePort, IsDispatcharrOutOfReach(refreshHttpStatus)));
+      kodi::QueueNotification(
+          QUEUE_ERROR, "",
+          Proxy().Enabled() && !IsDispatcharrOutOfReach(refreshHttpStatus)
+              ? kTimeshiftProxyError
+              : BuildLiveFileServerLostMessage(probePort, IsDispatcharrOutOfReach(refreshHttpStatus)));
     }
     return 0;
   }
@@ -5782,6 +5814,14 @@ int DispatcharrClient::ReadLiveTimeshiftStreamOnce(uint8_t* buffer, unsigned int
   int64_t segByteSize = seg->byteSize;
   int64_t segSequence = seg->sequence;
   std::string segFilename = seg->filename;
+  // Segment names share the manifest name's single-component rules. Validate on use, so a
+  // manifest refresh doesn't have to walk the entire rolling window twice.
+  if (Proxy().Enabled() && !IsValidManifestRouteName(segFilename))
+  {
+    m_liveTimeshiftStream.fatal = true;
+    kodi::Log(ADDON_LOG_ERROR, "pvr.dispatcharr-unofficial: rejected unsafe timeshift segment name");
+    return 0;
+  }
 
   int64_t offsetInSegment = m_liveTimeshiftStream.position - segByteOffset;
   unsigned int wantSize = 0;
@@ -5836,7 +5876,12 @@ int DispatcharrClient::ReadLiveTimeshiftStreamOnce(uint8_t* buffer, unsigned int
   // file, before that mismatch can silently misalign every later
   // segment's computed byteOffset for the rest of this session).
   int64_t serverReportedTotal = -1;
-  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+  CurlHeaderList headers;
+  if (!headers.Install(curl, Proxy(), url, BaseUrl()))
+  {
+    m_liveTimeshiftStream.fatal = true;
+    return 0;
+  }
   curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, FixedBufferWriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
@@ -5852,6 +5897,8 @@ int DispatcharrClient::ReadLiveTimeshiftStreamOnce(uint8_t* buffer, unsigned int
   auto segmentFetchStart = std::chrono::steady_clock::now();
   stateLock.unlock();
   CURLcode res = curl_easy_perform(curl);
+  // The easy handle persists across reads, the header list lives only for this transfer.
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, nullptr);
   long httpCode = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
   stateLock.lock();

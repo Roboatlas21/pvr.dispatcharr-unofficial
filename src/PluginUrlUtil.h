@@ -22,6 +22,11 @@ bool IsValidTimeshiftPort(int port);
 // builder only covers the shared prefix.
 std::string BuildTimeshiftSegmentBaseUrl(const std::string& host, int httpPort, const std::string& segmentRoutePrefix);
 
+// The proxy exposes only /timeshift/<channel>/ on the configured HTTPS origin.
+// Only unescaped, single-component channel IDs and URL-safe plugin tokens are accepted.
+std::string BuildProxiedTimeshiftBaseUrl(const std::string& origin, const std::string& channelUuid,
+                                         const std::string& accessToken, const std::string& routePrefix);
+
 // ReadLiveTimeshiftStream()'s segment URL: the base above, the segment's filename, "?token=" and the buffer's access
 // token, then "&viewer_id=" and this viewer's id when it has one. The file server refreshes that viewer's own heartbeat
 // on each read that carries it (timeshift_buffer 0.8.17): before, only the API heartbeat did, so a viewer whose

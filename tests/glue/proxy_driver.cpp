@@ -7,9 +7,11 @@
 
 #include <curl/curl.h>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <thread>
 
 using namespace dispatcharr;
 extern "C" CURL* __real_curl_easy_init();
@@ -46,7 +48,34 @@ int main(int argc, char** argv)
     assert(client.GetChannels(channels, error) && channels.size() == 1);
     assert(client.GetXmlTvGuide(guide, error) && guide == "<tv/>");
     assert(!client.GetXmlTvGuide(guide, error, nullptr, 2));
-    assert(!client.OpenLiveTimeshiftStream("test", error));
+    uint8_t liveBytes[4]{};
+    for (const auto* channel : {"test", "fallback"})
+    {
+      assert(client.OpenLiveTimeshiftStream(channel, error));
+      if (std::string(channel) == "test")
+      {
+        // Pausing stops segment reads. Kodi still polls length, keeping the viewer registered.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10100));
+        assert(client.GetLiveTimeshiftStreamLength() == 30);
+      }
+      // SEEK_END forces a conditional manifest fetch, even within the usual polling interval.
+      assert(client.SeekLiveTimeshiftStream(-8, SEEK_END) == 22);
+      assert(client.ReadLiveTimeshiftStream(liveBytes, 4) == 4);
+      assert(std::string(reinterpret_cast<char*>(liveBytes), 4) == "2345");
+      assert(client.SeekLiveTimeshiftStream(4, SEEK_SET) == 4);
+      assert(client.ReadLiveTimeshiftStream(liveBytes, 4) == 4);
+      assert(std::string(reinterpret_cast<char*>(liveBytes), 4) == "4567");
+      client.CloseLiveTimeshiftStream();
+    }
+    for (const auto* channel : {"redirect", "denied"})
+    {
+      assert(!client.OpenLiveTimeshiftStream(channel, error));
+      assert(error.find("/timeshift/") != std::string::npos && !client.IsLiveTimeshiftStreamOpen());
+    }
+    assert(!client.OpenLiveTimeshiftStream("escape", error));
+    assert(client.OpenLiveTimeshiftStream("unsafe", error));
+    assert(client.ReadLiveTimeshiftStream(liveBytes, 4) == 0);
+    client.CloseLiveTimeshiftStream();
     std::string playback;
     assert(client.CreateCatchupSession("test", 1700000000, 60, playback, error));
     WebSocketClient ws;

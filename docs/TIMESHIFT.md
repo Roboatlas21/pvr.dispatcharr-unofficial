@@ -2,6 +2,10 @@
 
 # Live TV pause/rewind ("timeshift")
 
+> Fork users with reverse proxy authentication enabled should follow the
+> [HTTPS timeshift setup](PROXY_TIMESHIFT.md). The direct HTTP port and LAN limitations below
+> apply when the two proxy settings are empty.
+
 Requested as "timeshifting with the live TV buffer held on the Dispatcharr
 side, similar to how tvheadend does timeshifting with Kodi." Originally
 concluded Dispatcharr has no equivalent to TVHeadend's server-side rolling

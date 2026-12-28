@@ -4,17 +4,26 @@ import base64
 import hashlib
 import http.client
 import http.server
+import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 SECRET = "proxy-test-canary"
 DATA = b"0123456789"
+TOKEN = "buffer_canary-12"
+ETAG = '"revision-1"'
+viewers = {}
+stopped = []
+conditional = []
+ranges = []
 hits = []
 blocked = []
 errors = []
@@ -37,11 +46,53 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if not ok:
             errors.append(why)
 
+    def manifest(self, channel):
+        result = {
+            "status": "ok",
+            "http_port": forbidden.server_port,
+            "segment_route_prefix": f"/{channel}/" if channel != "escape" else "/../api/",
+            "segments": [
+                {
+                    "filename": f"seg_{seq:05d}.ts" if channel != "unsafe" else "../../api/private",
+                    "sequence": seq,
+                    "duration_ms": 2000,
+                    "byte_size": len(DATA),
+                }
+                for seq in range(3)
+            ],
+        }
+        if channel != "fallback":
+            result["manifest_route_name"] = "manifest.json"
+        return result
+
+    def plugin(self, body):
+        self.check(self.command == "POST" and self.headers.get("Authorization") == "Bearer jwt", "plugin login")
+        request = json.loads(body)
+        action, params = request["action"], request["params"]
+        channel = params["channel_uuid"]
+        result = {"status": "ok"}
+        if action == "start_buffer":
+            viewers[channel] = params["viewer_id"]
+            self.check(len(viewers[channel]) == 16, "missing viewer")
+            result.update(http_port=forbidden.server_port, playlist_route=f"/{channel}/live.m3u8", access_token=TOKEN)
+            if channel != "fallback":
+                result.update(segment_route_prefix=f"/{channel}/", manifest_route_name="manifest.json")
+        else:
+            self.check(params["viewer_id"] == viewers[channel] and params["access_token"] == TOKEN, "plugin tokens")
+            if action == "get_live_manifest":
+                self.check(channel in ("fallback", "redirect", "denied"), "unexpected action fallback")
+                result = self.manifest(channel)
+            elif action == "stop_buffer":
+                stopped.append(channel)
+            else:
+                self.check(action == "heartbeat", "unexpected action")
+        return self.reply(200, json.dumps({"success": True, "result": result}).encode())
+
     def do_GET(self):
         if self.server is forbidden:
             blocked.append(self.path)
             return self.reply(403)
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         secret = self.headers.get("X-Dispatcharr-Proxy")
         if secret == "rejected-test-value":
             return self.reply(403, secret.encode())
@@ -49,6 +100,28 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         hits.append(path)
         redirect = f"https://127.0.0.1:{forbidden.server_port}/blocked"
+        if path == "/api/plugins/plugins/timeshift_buffer/run/":
+            return self.plugin(body)
+        if path.startswith("/timeshift/"):
+            _, _, channel, name = path.split("/")
+            self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "buffer API auth")
+            query = parse_qs(urlsplit(self.path).query)
+            self.check(query == {"token": [TOKEN], "viewer_id": [viewers[channel]]}, "buffer tokens")
+            if channel == "redirect":
+                return self.reply(302, Location=redirect)
+            if channel == "denied":
+                return self.reply(403)
+            if name == "manifest.json":
+                if self.headers.get("If-None-Match") == ETAG:
+                    conditional.append(channel)
+                    return self.reply(304, ETag=ETAG)
+                return self.reply(200, json.dumps(self.manifest(channel)).encode(), ETag=ETAG)
+            if name == "live.m3u8":
+                self.check(self.command == "HEAD", "playlist probe")
+                return self.reply(200)
+            ranges.append((channel, name, self.headers.get("Range")))
+        else:
+            self.check(TOKEN not in self.path, "buffer token outside mount")
         if path == "/api/core/version/":
             return self.reply(200, b'{"version":"test"}')
         if path == "/api/accounts/token/":
@@ -110,14 +183,17 @@ def request(url, method="GET", **headers):
 
 def run():
     env = dict(os.environ, PROXY_TEST_CERT=str(cert), GLUE_LOG="1")
-    with subprocess.Popen(
-        [sys.argv[1], str(origin.server_port)],
-        env=env,
-        text=True,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as proc:
+    with (
+        tempfile.TemporaryFile(mode="w+") as captured,
+        subprocess.Popen(
+            [sys.argv[1], str(origin.server_port)],
+            env=env,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=captured,
+        ) as proc,
+    ):
         try:
             urls = [proc.stdout.readline().strip() for _ in range(5)]
             assert all(urls), "helper exited before registration"
@@ -140,14 +216,101 @@ def run():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-            log = proc.stderr.read()
-            assert SECRET not in log and "rejected-test-value" not in log
+            captured.seek(0)
+            log = captured.read()
+            assert SECRET not in log and TOKEN not in log and "rejected-test-value" not in log
             print(log)
         assert proc.returncode == 0
     assert not blocked and not errors, (blocked, errors)
+    assert stopped == ["test", "fallback", "redirect", "denied", "escape", "unsafe"]
+    assert "test" in conditional
+    for channel in ("test", "fallback", "redirect", "denied"):
+        assert f"/timeshift/{channel}/live.m3u8" in hits
+    assert ranges == [
+        (channel, filename, header)
+        for channel in ("test", "fallback")
+        for filename, header in (("seg_00002.ts", "bytes=2-5"), ("seg_00000.ts", "bytes=4-7"))
+    ]
     assert hits.count("/output/epg") == 2
     assert hits.count("/api/channels/recordings/1/file/") >= 2
     print(f"Verified {len(hits)} protected requests. No requests reached the other origin.")
+
+
+def check_nginx(binary):
+    # Exercise the shipped location with a real HTTPS listener and a private HTTP backend.
+    seen = []
+
+    class Buffer(Upstream):
+        def do_GET(self):
+            seen.append((self.path, self.headers))
+            return self.reply(206, b"2345", Content_Range="bytes 2-5/10", ETag=ETAG)
+
+        do_HEAD = do_GET
+
+    context = ssl.create_default_context(cafile=str(cert))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Buffer) as backend:
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        location = (Path(__file__).resolve().parents[2] / "docs/nginx-timeshift.conf.example").read_text()
+        location = location.replace("dispatcharr:9192", f"127.0.0.1:{backend.server_port}")
+        config = Path(tmp) / "nginx.conf"
+        config.write_text(f"""
+            daemon off;
+            master_process off;
+            pid {tmp}/nginx.pid;
+            events {{}}
+            http {{
+              access_log {tmp}/access.log;
+              client_body_temp_path {tmp}/body;
+              proxy_temp_path {tmp}/proxy;
+              fastcgi_temp_path {tmp}/fastcgi;
+              scgi_temp_path {tmp}/scgi;
+              uwsgi_temp_path {tmp}/uwsgi;
+              server {{
+                listen 127.0.0.1:{port} ssl;
+                ssl_certificate {cert};
+                ssl_certificate_key {key};
+                set $dispatcharr_proxy_secret "{SECRET}";
+                {location}
+              }}
+            }}
+        """)
+        target = f"/test/seg_00002.ts?token={TOKEN}&viewer_id=abc"
+        with subprocess.Popen([binary, "-e", "stderr", "-p", tmp, "-c", str(config)]) as server:
+            try:
+                for _ in range(100):
+                    assert server.poll() is None, "nginx failed to start"
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=1):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(0.03)
+                for supplied, expected in ((None, 403), (SECRET.upper(), 403), (SECRET, 206)):
+                    headers = {"Range": "bytes=2-5", "If-None-Match": ETAG, "Authorization": "Bearer dummy"}
+                    if supplied:
+                        headers["X-Dispatcharr-Proxy"] = supplied
+                    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=4, context=context)
+                    try:
+                        conn.request("GET", "/timeshift" + target, headers=headers)
+                        res = conn.getresponse()
+                        data = res.read()
+                        assert res.status == expected
+                        if expected == 206:
+                            assert data == b"2345" and res.getheader("Content-Range") == "bytes 2-5/10"
+                            assert res.getheader("ETag") == ETAG and "no-store" in res.getheader("Cache-Control")
+                    finally:
+                        conn.close()
+            finally:
+                server.terminate()
+        backend.shutdown()
+    assert len(seen) == 1
+    path, headers = seen[0]
+    assert path == target and headers["Range"] == "bytes=2-5" and headers["If-None-Match"] == ETAG
+    assert "Authorization" not in headers and "X-Dispatcharr-Proxy" not in headers
+    assert TOKEN not in (Path(tmp) / "access.log").read_text()
+    print("Verified nginx timeshift mount, access checks, query, headers, ranges and cache policy.")
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -180,4 +343,6 @@ with tempfile.TemporaryDirectory() as tmp:
     for server in (forbidden, origin):
         server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    if len(sys.argv) > 2:
+        check_nginx(sys.argv[2])
     run()

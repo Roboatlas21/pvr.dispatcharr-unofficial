@@ -4324,13 +4324,9 @@ try
   if (dispatcharr::ShouldWarmLiveStream(liveTimeshiftMode, streamUrl))
     m_client.StartLiveStreamWarmUp(streamUrl);
 
-  if (m_relay)
+  // Server-side reads go through the addon's authenticated curl callbacks directly.
+  if (m_relay && liveTimeshiftMode != kLiveTimeshiftServer)
   {
-    if (liveTimeshiftMode == kLiveTimeshiftServer)
-    {
-      kodi::QueueNotification(QUEUE_ERROR, "", "Select Off or Local timeshift for reverse proxy playback.");
-      return PVR_ERROR_REJECTED;
-    }
     // Strip Kodi options on the upstream request. Keep Piers' own warm-up on
     // the original HTTPS endpoint, before substituting the local URL.
     streamUrl = m_relay->Register(streamUrl.substr(0, streamUrl.find('|')));

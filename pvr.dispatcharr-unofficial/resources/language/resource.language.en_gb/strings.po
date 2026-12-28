@@ -90,7 +90,7 @@ msgid "Live TV pause/rewind (timeshift)"
 msgstr ""
 
 msgctxt "#30028"
-msgid "Off (default): plain live stream, no pause/rewind, works immediately. Local: real pause/rewind buffered on this device via inputstream.ffmpegdirect (must be installed, or live playback fails). Doesn't persist across a Kodi restart or follow you to another device. Server-side: pause/rewind/fast-forward buffered by Dispatcharr via the companion Timeshift Buffer plugin, one buffer per channel shared by every device watching it; each device can rewind only as far back as it has been watching. Needs a Dispatcharr admin account and the plugin's HTTP port reachable from this device."
+msgid "Off (default): plain live stream, no pause/rewind, works immediately. Local: real pause/rewind buffered on this device via inputstream.ffmpegdirect (must be installed, or live playback fails). Doesn't persist across a Kodi restart or follow you to another device. Server-side: pause/rewind/fast-forward buffered by Dispatcharr via the companion Timeshift Buffer plugin, one buffer per channel shared by every device watching it; each device can rewind only as far back as it has been watching. Needs a Dispatcharr admin account. With reverse proxy auth, configure /timeshift/ on the same HTTPS server. Otherwise this device needs private access to the plugin's HTTP port."
 msgstr ""
 
 msgctxt "#30035"
@@ -446,7 +446,7 @@ msgid "Reverse proxy header name"
 msgstr ""
 
 msgctxt "#30127"
-msgid "Optional. Use a custom name such as X-Dispatcharr-Proxy. Requires verified HTTPS. Use Off or Local timeshift. Leave both proxy fields empty to disable."
+msgid "Optional. Use a custom name such as X-Dispatcharr-Proxy. Requires verified HTTPS. Server-side timeshift needs the protected /timeshift/ route. Leave both proxy fields empty to disable."
 msgstr ""
 
 msgctxt "#30128"

@@ -177,12 +177,10 @@ public:
   // (dispatcharr-plugin/timeshift_buffer/ in this repo -- not built into
   // Dispatcharr itself, must be installed and enabled separately), and
   // keeps the buffer's access token (and, from timeshift_buffer 0.8.19, its
-  // file-server route) for the reads that follow. The file server is always
-  // reached over http:// regardless of the use_https setting, since the
-  // plugin's minimal file server has no TLS of its own and isn't assumed to
-  // sit behind whatever reverse proxy/TLS termination the main API port
-  // might (see docs/TIMESHIFT.md for the limitation this implies if your
-  // setup splits those differently). Requires the Dispatcharr account this addon is
+  // file-server route) for the reads that follow. With reverse proxy auth the
+  // file server is mounted under /timeshift/ on the same verified HTTPS origin.
+  // Otherwise it uses the plugin's own HTTP port, even if the API uses HTTPS.
+  // Requires the Dispatcharr account this addon is
   // configured with to be an admin account -- confirmed against
   // Dispatcharr's own source (apps/accounts/permissions.py) that the
   // plugin run endpoint requires IsAdmin (user_level >= 10) for POST, not
@@ -1044,6 +1042,7 @@ private:
   // One short request to the timeshift_buffer plugin's file server (see dispatcharr::IsTimeshiftFileServerReachable()):
   // false only when nothing answered. A probe cut short by the shutdown abort says nothing, so it counts as reachable.
   bool ProbeTimeshiftFileServer(const std::string& url);
+  std::string LiveTimeshiftProbeUrlLocked() const; // caller holds m_liveStateMutex
   // Set once the addon instance is being torn down: every request in flight, and every
   // one started afterwards, then ends at once instead of running to its timeout.
   // Mutable because ApplyStandardCurlOptions() is const and hands libcurl its address.
@@ -1422,8 +1421,8 @@ private:
     // comment has the full mechanism) and reused for every later segment
     // fetch, since it doesn't change for the life of the buffer.
     std::string accessToken;
-    std::string segmentBaseUrl; // "http://host:port/<uuid>/" -- filename appended per-request
-    int fileServerPort = 0;     // the port in segmentBaseUrl, for the message when it cannot be reached
+    std::string segmentBaseUrl; // direct HTTP or the authenticated HTTPS /timeshift/<uuid>/ mount
+    int fileServerPort = 0;     // plugin port for direct-mode diagnostics
     // Ordered by sequence, append-only for the life of this open stream --
     // byteOffset/timeOffsetMs are this stream's OWN fixed-origin addressing,
     // deliberately NOT the plugin response's own (relative-to-that-fetch)
