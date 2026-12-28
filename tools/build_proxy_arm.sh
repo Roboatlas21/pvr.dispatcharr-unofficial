@@ -19,8 +19,12 @@ case "$line" in
   *) exit 1 ;;
 esac
 sudo apt-get install -y "g++-$triplet" zip
-out="$PWD/build-arm"
-mkdir -p "$out/$id" "$out/obj"
+# Fresh objects, resources and archive even when rebuilding the same revision.
+mkdir -p build-arm
+out=$(mktemp -d "$PWD/build-arm/stage.XXXXXXXX")
+trap 'rm -rf -- "$out"' EXIT
+export OBJ_DIR="$out/obj"
+mkdir "$out/$id" "$OBJ_DIR"
 url="https://github.com/BruiserBrody17/$id/releases/download/$version-$line/addon-$id-$version-coreelec-$arch.zip"
 curl -fsSL --retry 3 "$url" -o "$out/manifest.source"
 echo "$digest  $out/manifest.source" | sha256sum -c -
@@ -39,11 +43,17 @@ deps=build-tests/_deps
 flags=(-std=c++17 -O2 -DNDEBUG -fPIC -pthread -I"$KODI_INCLUDE" -I"$deps/json-src/single_include" -I"$deps/pugixml-src/src" -I"$out")
 # shellcheck disable=SC2016 # each child bash expands its arguments after xargs appends the source path
 printf '%s\0' src/*.cpp "$deps/pugixml-src/src/pugixml.cpp" | xargs -0 -P 3 -n1 bash -c \
-  'src=${*: -1}; "$CXX" "${@:1:$#-1}" -c "$src" -o "build-arm/obj/$(basename "$src").o"' _ "${flags[@]}"
+  'src=${*: -1}; "$CXX" "${@:1:$#-1}" -c "$src" -o "$OBJ_DIR/$(basename "$src").o"' _ "${flags[@]}"
 cd "$out"
 so="$id/$id.so.$version"
 "$CXX" -shared -pthread -Wl,-z,defs -Wl,-soname,"$id.so.$version" -o "$so" obj/*.o -L. -lcurl -latomic
 "$triplet-strip" --strip-unneeded "$so"
 readelf -h -d "$so"
 nm -D "$so" | grep ' ADDON_Create$'
-zip -qr "addon-$id-$version.$revision-proxy-$line-$arch.zip" "$id"
+archive="addon-$id-$version.$revision-proxy-$line-$arch.zip"
+zip -qr "$archive" "$id"
+cd ..
+mv -fT -- "$out/$archive" "$archive"
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+  printf 'package=build-arm/%s\n' "$archive" >> "$GITHUB_OUTPUT"
+fi

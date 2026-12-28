@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -602,8 +603,16 @@ int main(int argc, char** argv)
       FAIL("proxy reset left a binding");
     set("proxy_header_name", "X-Dispatcharr-Proxy");
     set("proxy_header_value", "proxy-test-canary");
-    if (!accepted() || !accepted())
-      FAIL("failed to create and reload a fresh binding");
+    if (!accepted())
+      FAIL("failed to create a fresh binding");
+    {
+      std::ifstream saved(path, std::ios::binary);
+      const std::string storedOrigin{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
+      if (!saved || storedOrigin != origin || std::filesystem::exists(pending))
+        FAIL("fresh binding did not persist the expected origin");
+    }
+    if (!accepted())
+      FAIL("failed to reload a fresh binding");
     g_throwOnSetting = nullptr;
     curl_global_cleanup();
     printf("RESULT fails=%d\n", g_fail.load());

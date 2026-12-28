@@ -5139,8 +5139,13 @@ int DispatcharrClient::HandleLiveTimeshiftSegmentFetchFailure()
       if (m_liveSession == session)
       {
         m_liveTimeshiftStream.fatal = true;
-        probeUrl = LiveTimeshiftProbeUrlLocked();
-        probePort = m_liveTimeshiftStream.fileServerPort;
+        // A lost buffer's playlist can return 403 or 404 through a healthy proxy.
+        // Keep the restart notice when the manifest already confirmed the loss.
+        if (!refreshFatal || !Proxy().Enabled())
+        {
+          probeUrl = LiveTimeshiftProbeUrlLocked();
+          probePort = m_liveTimeshiftStream.fileServerPort;
+        }
       }
     }
     // A file server that stopped answering mid-session (the container restarted without the port, a firewall rule)
