@@ -1,0 +1,58 @@
+#include "PlaybackRelay.h"
+#include "WebSocketHandshake.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+using namespace dispatcharr;
+
+TEST_CASE("Proxy credentials are optional and cannot inject or replace authentication and routing headers", "[proxy]")
+{
+  ProxyAuth empty;
+  CHECK_FALSE(empty.Enabled());
+  CHECK(empty.Valid());
+  CHECK(empty.Header().empty());
+  ProxyAuth auth{"X-Dispatcharr-Proxy", "test-value"};
+  REQUIRE(auth.Valid());
+  CHECK(auth.Header() == "X-Dispatcharr-Proxy: test-value");
+  CHECK(BuildWebSocketHandshakeRequest("/ws/", "media.example", 443, "key", auth.Header())
+            .find("\r\nX-Dispatcharr-Proxy: test-value\r\n\r\n") != std::string::npos);
+  for (auto name :
+       {"", "Authorization", "Host", "X-API-key", "X-FORWARDED-For", "X-Real-IP", "X-Name: bad", "X-a\r\nTest"})
+    CHECK_FALSE((ProxyAuth{name, "test"}.Valid()));
+  for (auto value : {"", "has space", "x\r\nHeader", "x\t", "abc\n"})
+    CHECK_FALSE((ProxyAuth{"X-Proxy", value}.Valid()));
+}
+
+TEST_CASE("Media routes bind to a verified origin and known Dispatcharr paths", "[proxy]")
+{
+  const std::string origin = "https://media.example:443";
+  CHECK(relay::AllowedMedia("https://MEDIA.example/proxy/ts/stream/ch-7?output_format=mpegts", origin));
+  CHECK(relay::AllowedMedia(origin + "/proxy/catchup/ch-7?session_id=opaque", origin));
+  CHECK(relay::AllowedMedia(origin + "/api/channels/logos/23/cache/", origin));
+  for (auto prefix : {"http://media.example", "https://provider.example", "https://media.example:9191",
+                      "https://user@media.example", "https://media.example@provider.example", "https://media.example:"})
+    CHECK_FALSE(SafeProxyUrl(std::string(prefix) + "/proxy/ts/stream/x", origin));
+  for (auto path : {"/api/accounts/", "/proxy/ts/stream/../secret", "/proxy/catchup/abc|x=y", "/proxy/ts/stream/a%2fb",
+                    "/proxy/catchup/", "/api/channels/logos/xyz/cache/"})
+    CHECK_FALSE(relay::AllowedMedia(origin + path, origin));
+}
+
+TEST_CASE("Loopback relay accepts only a registered id shape, exact Host and one range", "[proxy]")
+{
+  const std::string host = "127.0.0.1:45678";
+  const std::string id(32, 'a');
+  const std::string base = "/" + id + " HTTP/1.1\r\nHost: " + host + "\r\n";
+  relay::Request req;
+  REQUIRE(relay::ParseRequest("GET " + base + "Range: bytes=5-19\r\n\r\n", host, req));
+  CHECK(req.id == id);
+  CHECK(req.range == "5-19");
+  CHECK_FALSE(req.head);
+  REQUIRE(relay::ParseRequest("HEAD " + base + "\r\n", host, req));
+  CHECK(req.head);
+  CHECK_FALSE(relay::ParseRequest("POST " + base + "\r\n", host, req));
+  CHECK_FALSE(relay::ParseRequest("GET " + base + "\r\n", "other.example", req));
+  CHECK_FALSE(relay::ParseRequest("GET https://other.example" + base + "\r\n", host, req));
+  for (auto line : {"Range: bytes=-", "Range: bytes=4-2,5-6", "Range: bytes=abcd", "Transfer-Encoding: chunked",
+                    "Host: other.example", "Origin: https://other.example", "Range: bytes=0-\r\nRange: bytes=2-"})
+    CHECK_FALSE(relay::ParseRequest("GET " + base + line + "\r\n\r\n", host, req));
+}

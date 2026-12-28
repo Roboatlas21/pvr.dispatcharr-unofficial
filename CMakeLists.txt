@@ -86,6 +86,7 @@ set(DISPATCHARR_SOURCES
     src/SocketWait.cpp
     src/TimeZoneUtil.cpp
     src/EpgTagUtil.cpp
+    src/PlaybackRelay.cpp
     src/RedirectPolicy.cpp
     src/Sha1.cpp
     src/StringUtil.cpp
@@ -146,6 +147,8 @@ set(DISPATCHARR_HEADERS
     src/TimeZoneUtil.h
     src/EpgTagUtil.h
     src/EdlDecision.h
+    src/PlaybackRelay.h
+    src/ProxyAuth.h
     src/RedirectPolicy.h
     src/Sha1.h
     src/StringUtil.h
@@ -234,7 +237,7 @@ set(DEPLIBS
 # propagate it to consumers, so this addon needs its own explicit link
 # against ws2_32 now that it also calls raw Winsock functions itself.
 if(WIN32)
-  list(APPEND DEPLIBS ws2_32)
+  list(APPEND DEPLIBS ws2_32 bcrypt)
 endif()
 
 # Android's depends-built curl is static-only (CURL_STATICLIB, confirmed via
