@@ -56,10 +56,12 @@ int main(int argc, char** argv)
       {
         // Pausing stops segment reads. Kodi still polls length, keeping the viewer registered.
         std::this_thread::sleep_for(std::chrono::milliseconds(10100));
-        assert(client.GetLiveTimeshiftStreamLength() == 30);
+        assert(client.GetLiveTimeshiftStreamLength() == 60);
       }
-      // SEEK_END forces a conditional manifest fetch, even within the usual polling interval.
-      assert(client.SeekLiveTimeshiftStream(-8, SEEK_END) == 22);
+      // After the manifest grows from three to six segments the live edge has a three-segment
+      // read-ahead margin. SEEK_END forces a fresh poll even inside the throttle interval.
+      assert(client.SeekLiveTimeshiftStream(0, SEEK_END) == 30);
+      assert(client.SeekLiveTimeshiftStream(22, SEEK_SET) == 22);
       assert(client.ReadLiveTimeshiftStream(liveBytes, 4) == 4);
       assert(std::string(reinterpret_cast<char*>(liveBytes), 4) == "2345");
       assert(client.SeekLiveTimeshiftStream(4, SEEK_SET) == 4);

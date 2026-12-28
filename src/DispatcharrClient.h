@@ -1006,8 +1006,8 @@ private:
   };
   HeadResult Head(const std::string& url, long timeoutMs, const std::string& apiKey = std::string());
 
-  // One short request to the timeshift_buffer plugin's file server (see dispatcharr::IsTimeshiftFileServerReachable()):
-  // false only when nothing answered. A probe cut short by the shutdown abort says nothing, so it counts as reachable.
+  // In direct mode any HTTP reply proves the port is up. Through the proxy, require a successful
+  // authenticated playlist HEAD. A probe cut short by shutdown still counts as reachable.
   bool ProbeTimeshiftFileServer(const std::string& url);
   std::string LiveTimeshiftProbeUrlLocked() const; // caller holds m_liveStateMutex
   // Set once the addon instance is being torn down: every request in flight, and every
