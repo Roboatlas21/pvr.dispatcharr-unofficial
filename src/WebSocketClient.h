@@ -25,6 +25,7 @@
 // pong reply.
 
 #include "WebSocketFrame.h"
+#include "ProxyAuth.h"
 
 #include <chrono>
 #include <cstdint>
@@ -50,7 +51,7 @@ public:
   // (with `error` set) if the TCP/TLS connect or the HTTP Upgrade
   // handshake fails.
   bool Connect(const std::string& host, int port, bool useTls, const std::string& pathAndQuery, bool verifySsl,
-               int connectTimeoutSeconds, std::string& error);
+               int connectTimeoutSeconds, std::string& error, const ProxyAuth& proxy = {});
 
   // A check this client makes while it waits (during the TCP/TLS connect, the handshake and every
   // read or write wait, all sliced to about half a second): when it returns true the wait ends at

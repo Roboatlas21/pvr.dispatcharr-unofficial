@@ -140,7 +140,7 @@ inline bool IsWebSocketHandshakeAcceptedForKey(const std::string& headerText, co
 // The peer's Sec-WebSocket-Accept answer to this key is checked by
 // IsWebSocketHandshakeAcceptedForKey() above.
 inline std::string BuildWebSocketHandshakeRequest(const std::string& pathAndQuery, const std::string& host, int port,
-                                                  const std::string& base64Key)
+                                                  const std::string& base64Key, const std::string& proxyHeader = {})
 {
   return "GET " + pathAndQuery +
          " HTTP/1.1\r\n"
@@ -152,8 +152,8 @@ inline std::string BuildWebSocketHandshakeRequest(const std::string& pathAndQuer
          "Sec-WebSocket-Key: " +
          base64Key +
          "\r\n"
-         "Sec-WebSocket-Version: 13\r\n"
-         "\r\n";
+         "Sec-WebSocket-Version: 13\r\n" +
+         (proxyHeader.empty() ? std::string() : proxyHeader + "\r\n") + "\r\n";
 }
 
 } // namespace dispatcharr

@@ -52,6 +52,18 @@
             <dependency type="enable" setting="use_https">true</dependency>
           </dependencies>
         </setting>
+        <setting id="proxy_header_name" type="string" label="30126" help="30127">
+          <level>0</level>
+          <default></default>
+          <constraints><allowempty>true</allowempty></constraints>
+          <control type="edit" format="string" />
+        </setting>
+        <setting id="proxy_header_value" type="string" label="30128" help="30129">
+          <level>0</level>
+          <default></default>
+          <constraints><allowempty>true</allowempty></constraints>
+          <control type="edit" format="string"><hidden>true</hidden></control>
+        </setting>
         <setting id="timeout" type="integer" label="30013" help="30014">
           <level>1</level>
           <default>30</default>

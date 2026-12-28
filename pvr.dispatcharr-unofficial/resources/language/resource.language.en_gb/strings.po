@@ -440,3 +440,19 @@ msgstr ""
 msgctxt "#30125"
 msgid "Used by the addon itself to have Kodi apply a settings change made while it was starting. Not shown."
 msgstr ""
+
+msgctxt "#30126"
+msgid "Reverse proxy header name"
+msgstr ""
+
+msgctxt "#30127"
+msgid "Optional. Use a custom name such as X-Dispatcharr-Proxy. Requires verified HTTPS. Use Off or Local timeshift. Leave both proxy fields empty to disable."
+msgstr ""
+
+msgctxt "#30128"
+msgid "Reverse proxy secret"
+msgstr ""
+
+msgctxt "#30129"
+msgid "Enter the matching secret without spaces. Kodi stores this in settings. Clear both proxy fields and restart the client before changing servers."
+msgstr ""

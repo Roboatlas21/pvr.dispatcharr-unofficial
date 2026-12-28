@@ -62,6 +62,7 @@ add_executable(pvr_dispatcharr_tests
   test_xmltv_parser.cpp
   test_timezone_util.cpp
   test_epg_tag_util.cpp
+  test_proxy_auth.cpp
   test_redirect_policy.cpp
   test_settings_during_construction.cpp
   test_sha1.cpp
@@ -140,6 +141,7 @@ add_executable(pvr_dispatcharr_tests
   ${DISPATCHARR_SRC_DIR}/XmlTvParser.cpp
   ${DISPATCHARR_SRC_DIR}/TimeZoneUtil.cpp
   ${DISPATCHARR_SRC_DIR}/EpgTagUtil.cpp
+  ${DISPATCHARR_SRC_DIR}/PlaybackRelay.cpp
   ${DISPATCHARR_SRC_DIR}/RedirectPolicy.cpp
   ${DISPATCHARR_SRC_DIR}/Sha1.cpp
   ${DISPATCHARR_SRC_DIR}/SocketWait.cpp
@@ -191,6 +193,10 @@ else()
   set(CURL_DEPLIB ${CURL_LIBRARIES})
 endif()
 target_link_libraries(pvr_dispatcharr_tests PRIVATE Catch2::Catch2WithMain pugixml::pugixml nlohmann_json::nlohmann_json ${CURL_DEPLIB})
+
+if(WIN32)
+  target_link_libraries(pvr_dispatcharr_tests PRIVATE ws2_32 bcrypt)
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(CTest)

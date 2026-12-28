@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "PVRDispatcharr.h"
 
 #include "AuthBackoff.h"
@@ -189,6 +190,8 @@ dispatcharr::Config PVRDispatcharr::LoadConfigFromSettings() const
   config.password = kodi::addon::GetSettingString("password", "");
   config.verifySsl = kodi::addon::GetSettingBoolean("verify_ssl", true);
   config.timeoutSeconds = kodi::addon::GetSettingInt("timeout", 30);
+  config.proxy.name = kodi::addon::GetSettingString("proxy_header_name", "");
+  config.proxy.value = kodi::addon::GetSettingString("proxy_header_value", "");
   config.apiKey = kodi::addon::GetSettingString("api_key", "");
   return config;
 }
@@ -627,6 +630,7 @@ static bool RestartSettingsDiffer(const dispatcharr::Config& applied, const disp
 {
   return applied.host != now.host || applied.port != now.port || applied.useHttps != now.useHttps ||
          applied.username != now.username || applied.password != now.password || applied.verifySsl != now.verifySsl ||
+         applied.proxy.name != now.proxy.name || applied.proxy.value != now.proxy.value ||
          applied.timeoutSeconds != now.timeoutSeconds || appliedRealtime != nowRealtime;
 }
 
@@ -1112,6 +1116,39 @@ PVRDispatcharr::PVRDispatcharr(const kodi::addon::IInstanceInfo& instance, bool 
 
 void PVRDispatcharr::Initialise()
 {
+  // Persist the origin before the first network operation. An edit to Host or
+  // Port must never repurpose a credential saved for the previous server.
+  constexpr const char* binding = "proxy_origin.txt";
+  const auto path = kodi::addon::GetUserPath(binding);
+  const auto& proxy = m_client.Proxy();
+  if (proxy.Enabled())
+  {
+    const auto origin = m_client.ProxyOrigin();
+    std::string owner;
+    // Use addon state rather than a settings write during instance creation.
+    // In Kodi 22 a synchronous settings delivery can deadlock construction.
+    const bool alreadyBound = kodi::vfs::FileExists(path, false);
+    if ((!alreadyBound && !SaveStateFile(binding, origin)) || !ReadStateFile(path, owner) || owner != origin)
+    {
+      kodi::QueueNotification(QUEUE_ERROR, "",
+                              "Check reverse proxy header, verified HTTPS and server. To change servers, clear both "
+                              "proxy settings and restart first.");
+      throw std::invalid_argument("Invalid or mismatched reverse proxy settings");
+    }
+  }
+  else if (kodi::vfs::FileExists(path, false))
+    kodi::vfs::DeleteFile(path);
+
+  if (proxy.Enabled())
+    m_relay = std::make_unique<PlaybackRelay>(
+        m_client.ProxyOrigin(), proxy, m_lastAppliedConfig.timeoutSeconds,
+        []()
+        {
+          kodi::QueueNotification(
+              QUEUE_ERROR, "",
+              "Blocked a redirect outside the reverse proxy. Select the Proxy stream profile in Dispatcharr.");
+        });
+
   // Before the first request, so the startup login is observed too.
   m_client.SetConnectionObserver([this](dispatcharr::ConnectionReport report) { OnConnectionObserved(report); });
   m_channelRefreshHours = kodi::addon::GetSettingInt("channel_refresh_hours", 12);
@@ -1584,6 +1621,8 @@ void PVRDispatcharr::Shutdown()
   // timeout to an unresponsive Dispatcharr -- 30 s by default, user-configurable far
   // higher -- which a Kodi exit or an addon restart would otherwise sit through.
   m_client.AbortInFlightRequests();
+  if (m_relay)
+    m_relay->Stop();
 
   // Join every tracked detached thread (see m_detachedThreads's own comment)
   // before anything else -- each one captured `this`, so it must finish
@@ -1887,7 +1926,7 @@ ADDON_STATUS PVRDispatcharr::OnAddonSettingChanged(const std::string& settingNam
   }
   else if (settingName == "host" || settingName == "port" || settingName == "use_https" || settingName == "username" ||
            settingName == "password" || settingName == "verify_ssl" || settingName == "timeout" ||
-           settingName == "api_key")
+           settingName == "proxy_header_name" || settingName == "proxy_header_value" || settingName == "api_key")
   {
     // Baked into DispatcharrClient's Config at construction (see
     // LoadConfigFromSettings()) -- changing the connection this addon
@@ -1914,6 +1953,10 @@ ADDON_STATUS PVRDispatcharr::OnAddonSettingChanged(const std::string& settingNam
       changed = StoreIfChanged(m_lastAppliedConfig.verifySsl, settingValue.GetBoolean());
     else if (settingName == "timeout")
       changed = StoreIfChanged(m_lastAppliedConfig.timeoutSeconds, settingValue.GetInt());
+    else if (settingName == "proxy_header_name")
+      changed = StoreIfChanged(m_lastAppliedConfig.proxy.name, settingValue.GetString());
+    else if (settingName == "proxy_header_value")
+      changed = StoreIfChanged(m_lastAppliedConfig.proxy.value, settingValue.GetString());
     else if (settingName == "api_key")
     {
       std::string value = settingValue.GetString();
@@ -2688,7 +2731,8 @@ void PVRDispatcharr::StartRealtimeUpdateThread()
                     WebSocketClient ws;
                     ws.SetStopCheck([&shouldStop]() { return shouldStop(); });
                     std::string pathAndQuery = "/ws/?token=" + token;
-                    if (ws.Connect(host, port, useHttps, pathAndQuery, verifySsl, timeoutSeconds, error))
+                    if (ws.Connect(host, port, useHttps, pathAndQuery, verifySsl, timeoutSeconds, error,
+                                   m_client.Proxy()))
                     {
                       // Fix for a real, confirmed bug found via a project-wide
                       // review (a 26th-pass audit), not itself independently
@@ -4176,6 +4220,12 @@ catch (...)
   return PVR_ERROR_FAILED;
 }
 
+std::string PVRDispatcharr::LogoForKodi(int logoId) const
+{
+  const auto url = m_client.GetChannelLogoUrl(logoId);
+  return m_relay ? m_relay->Register(url) : url;
+}
+
 PVR_ERROR PVRDispatcharr::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& results)
 try
 {
@@ -4199,7 +4249,7 @@ try
     channel.SetSubChannelNumber(static_cast<unsigned int>(dispatcharr::SubChannelNumber(ch.channelNumber)));
     channel.SetChannelName(ch.name);
     if (ch.logoId >= 0)
-      channel.SetIconPath(m_client.GetChannelLogoUrl(ch.logoId));
+      channel.SetIconPath(LogoForKodi(ch.logoId));
     channel.SetIsHidden(false);
     // Confirmed live (2026-09-14): this was never set, so Kodi's own
     // "hasarchive" (JSON-RPC PVR.GetChannels/PVR.GetChannelDetails, and
@@ -4274,6 +4324,20 @@ try
   if (dispatcharr::ShouldWarmLiveStream(liveTimeshiftMode, streamUrl))
     m_client.StartLiveStreamWarmUp(streamUrl);
 
+  if (m_relay)
+  {
+    if (liveTimeshiftMode == kLiveTimeshiftServer)
+    {
+      kodi::QueueNotification(QUEUE_ERROR, "", "Select Off or Local timeshift for reverse proxy playback.");
+      return PVR_ERROR_REJECTED;
+    }
+    // Strip Kodi options on the upstream request. Keep Piers' own warm-up on
+    // the original HTTPS endpoint, before substituting the local URL.
+    streamUrl = m_relay->Register(streamUrl.substr(0, streamUrl.find('|')));
+    if (streamUrl.empty())
+      return PVR_ERROR_FAILED;
+  }
+
   // Live pause/rewind ("timeshift") is opt-in via live_timeshift_mode --
   // see docs/TIMESHIFT.md for the full history: an earlier local
   // (inputstream.ffmpegdirect on-device buffer) mode was removed once
@@ -4309,8 +4373,7 @@ try
     kodi::Log(ADDON_LOG_DEBUG, "pvr.dispatcharr-unofficial: GetChannelStreamProperties: returning %zu properties",
               properties.size());
     for (const auto& p : properties)
-      kodi::Log(ADDON_LOG_DEBUG, "pvr.dispatcharr-unofficial:   prop %s = %s", p.GetName().c_str(),
-                p.GetValue().c_str());
+      kodi::Log(ADDON_LOG_DEBUG, "pvr.dispatcharr-unofficial: stream property %s", p.GetName().c_str());
   }
   return PVR_ERROR_NO_ERROR;
 }
@@ -4823,8 +4886,10 @@ try
   // occasionally slow is still credible, but this particular fix for it
   // isn't, so a future attempt shouldn't retry forcing "ffmpeg" mode
   // without knowing it was already tried and made things worse.
-  for (const auto& p :
-       dispatcharr::BuildCatchupStreamProperties(m_client.UrlForKodi(playbackUrl), m_enableCatchupFfmpegdirectSeek))
+  const auto playerUrl = m_relay ? m_relay->Register(playbackUrl) : m_client.UrlForKodi(playbackUrl);
+  if (playerUrl.empty())
+    return PVR_ERROR_REJECTED;
+  for (const auto& p : dispatcharr::BuildCatchupStreamProperties(playerUrl, m_enableCatchupFfmpegdirectSeek))
     properties.emplace_back(p.name, p.value);
 
   // PVR_STREAM_PROPERTY_EPGPLAYBACKASLIVE was tried here too (a plain
@@ -5013,7 +5078,7 @@ try
     // The cached copy on Dispatcharr is preferred over the programme's external address (one server for the device to
     // reach, and the image is already fetched); the external address stands in only when no logo was made for it.
     const std::string poster =
-        rec.posterLogoId >= 0 ? m_client.GetChannelLogoUrl(rec.posterLogoId) : m_client.UrlForKodi(rec.posterUrl);
+        rec.posterLogoId >= 0 ? LogoForKodi(rec.posterLogoId) : m_client.UrlForKodi(rec.posterUrl);
     if (!poster.empty())
       recording.SetThumbnailPath(poster);
     // The same rule as the guide entry the recording came from (a season of 0 is a real one, an episode needs a

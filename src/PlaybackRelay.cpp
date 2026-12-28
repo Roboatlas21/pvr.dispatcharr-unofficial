@@ -1,0 +1,583 @@
+#include "PlaybackRelay.h"
+#include "SocketWait.h"
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <bcrypt.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <future>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace dispatcharr
+{
+using namespace std::chrono_literals;
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+using Socket = curl_socket_t;
+constexpr auto kLogos = "/api/channels/logos/";
+
+std::string Trim(const std::string& text)
+{
+  auto start = text.find_first_not_of(" \t");
+  return start == std::string::npos ? "" : text.substr(start, text.find_last_not_of(" \t") - start + 1);
+}
+
+bool SingleRange(const std::string& range)
+{
+  const auto dash = range.find('-');
+  return range.size() > 1 && range.size() <= 41 && dash != std::string::npos &&
+         range.find('-', dash + 1) == std::string::npos && range.find_first_not_of("0123456789-") == std::string::npos;
+}
+
+std::string NewId()
+{
+  unsigned char bytes[16];
+#ifdef _WIN32
+  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+#else
+  if (!std::ifstream("/dev/urandom", std::ios::binary).read(reinterpret_cast<char*>(bytes), sizeof(bytes)))
+#endif
+    throw std::runtime_error("Cannot obtain playback session randomness");
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string id;
+  for (unsigned char b : bytes)
+  {
+    id += hex[b >> 4];
+    id += hex[b & 15];
+  }
+  return id;
+}
+
+void CloseSocket(Socket s)
+{
+  if (s == CURL_SOCKET_BAD)
+    return;
+#ifdef _WIN32
+  closesocket(s);
+#else
+  close(s);
+#endif
+}
+
+bool Nonblocking(Socket s)
+{
+#ifdef _WIN32
+  u_long on = 1;
+  return ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+#ifdef SO_NOSIGPIPE
+  int on = 1;
+  if (setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0)
+    return false;
+#endif
+  return fcntl(s, F_SETFD, FD_CLOEXEC) == 0 && fcntl(s, F_SETFL, O_NONBLOCK) == 0;
+#endif
+}
+
+// Slow consumers apply backpressure directly to curl. Never accumulate media in memory.
+bool Send(Socket s, const char* data, size_t len, const std::atomic<bool>& stop)
+{
+  auto deadline = Clock::now() + 15s;
+  while (len && !stop && Clock::now() < deadline)
+  {
+    const int ready = WaitForSocketReady(s, true, 200ms);
+    if (ready < 0)
+      return false;
+    if (!ready)
+      continue;
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
+    auto sent = send(s, data, static_cast<int>(len), flags);
+    if (sent <= 0)
+      return false;
+    data += sent;
+    len -= sent;
+  }
+  return len == 0;
+}
+
+struct Transfer
+{
+  Socket socket;
+  const std::atomic<bool>& stop;
+  CURL* curl;
+  bool head;
+  bool started = false;
+  std::string responseFields;
+  bool Reply(long status)
+  {
+    if (started)
+      return true;
+    started = true;
+    std::string reply = "HTTP/1.1 " + std::to_string(status) + " " +
+                        (status == 200   ? "OK"
+                         : status == 206 ? "Partial Content"
+                                         : "Error") +
+                        "\r\nConnection: close\r\nCache-Control: no-store\r\n";
+    if (status == 200 || status == 206 || status == 416)
+      reply += responseFields;
+    reply += "\r\n";
+    return Send(socket, reply.data(), reply.size(), stop);
+  }
+
+  // Reconstruct only media metadata. Never forward Location, Set-Cookie,
+  // authentication challenges, raw errors or arbitrary upstream headers.
+  static size_t Header(char* data, size_t size, size_t count, void* opaque) noexcept
+  try
+  {
+    auto& t = *static_cast<Transfer*>(opaque);
+    const size_t len = size * count;
+    std::string line(data, len);
+    if (line.rfind("HTTP/", 0) == 0)
+      t.responseFields.clear();
+    if (len < 3 || len > 256 || line.substr(len - 2) != "\r\n")
+      return len;
+    line.resize(len - 2);
+    const auto pos = line.find(':');
+    if (pos == std::string::npos)
+      return len;
+    auto name = ToLower(line.substr(0, pos));
+    auto value = Trim(line.substr(pos + 1));
+    if (value.empty() || t.responseFields.size() > 1024)
+      return len;
+    if ((name == "content-length" && value.find_first_not_of("0123456789") == std::string::npos) ||
+        (name == "accept-ranges" && value == "bytes") ||
+        (name == "content-range" && value.rfind("bytes ", 0) == 0 &&
+         value.find_first_not_of("0123456789-/*", 6) == std::string::npos) ||
+        (name == "content-type" &&
+         value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-+.") ==
+             std::string::npos &&
+         (value.rfind("video/", 0) == 0 || value.rfind("audio/", 0) == 0 || value.rfind("image/", 0) == 0 ||
+          value == "application/octet-stream")))
+      t.responseFields += name + ": " + value + "\r\n";
+    return len;
+  }
+  catch (...)
+  {
+    return 0;
+  }
+
+  static size_t Write(char* data, size_t size, size_t count, void* opaque) noexcept
+  try
+  {
+    auto& t = *static_cast<Transfer*>(opaque);
+    long status = 0;
+    curl_easy_getinfo(t.curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200 && status != 206)
+      return 0;
+    if (!t.Reply(status) || !Send(t.socket, data, size * count, t.stop))
+      return 0;
+    return size * count;
+  }
+  catch (...)
+  {
+    return 0;
+  }
+
+  static int Progress(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+  {
+    auto& t = *static_cast<Transfer*>(opaque);
+    // One request per connection. Further input means disconnect or pipelining.
+    return t.stop || WaitForSocketReady(t.socket, false, 0ms) != 0;
+  }
+};
+} // namespace
+
+bool relay::AllowedMedia(const std::string& url, const std::string& origin)
+{
+  if (!SafeProxyUrl(url, origin))
+    return false;
+  const auto pathAt = url.find('/', 8);
+  if (pathAt == std::string::npos)
+    return false;
+  const auto path = url.substr(pathAt, url.find('?', pathAt) - pathAt);
+  for (const std::string prefix : {"/proxy/ts/stream/", "/proxy/catchup/", kLogos})
+  {
+    if (path.rfind(prefix, 0) != 0)
+      continue;
+    auto id = path.substr(prefix.size());
+    if (prefix == kLogos)
+    {
+      if (id.size() <= 7 || id.substr(id.size() - 7) != "/cache/")
+        return false;
+      id.resize(id.size() - 7);
+      return id.find_first_not_of("0123456789") == std::string::npos;
+    }
+    if (!id.empty() && id.back() == '/')
+      id.pop_back();
+    return !id.empty() && id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") ==
+                              std::string::npos;
+  }
+  return false;
+}
+
+bool relay::ParseRequest(const std::string& message, const std::string& host, Request& request)
+{
+  request = {};
+  if (message.size() > 16384 || message.find("\r\n\r\n") == std::string::npos ||
+      message.find("\r\n\r\n") + 4 != message.size() || message.find('\0') != std::string::npos)
+    return false;
+  const auto end = message.find("\r\n");
+  const auto first = message.substr(0, end);
+  const auto start = first.find(' ');
+  const auto last = first.rfind(' ');
+  if (start == last || (first.substr(last) != " HTTP/1.1" && first.substr(last) != " HTTP/1.0"))
+    return false;
+  request.head = first.substr(0, start) == "HEAD";
+  if (!request.head && first.substr(0, start) != "GET")
+    return false;
+  const auto path = first.substr(start + 1, last - start - 1);
+  // Kodi 22 RC1 can add a mimetype query to a probe. It is never sent upstream.
+  if (path.empty() || path.front() != '/' || (path.size() != 33 && path.find("?mimetype=") != 33))
+    return false;
+  request.id = path.substr(1, 32);
+  if (request.id.find_first_not_of("0123456789abcdef") != std::string::npos)
+    return false;
+  bool haveHost = false;
+  for (size_t p = end + 2; p < message.size() - 2;)
+  {
+    const auto next = message.find("\r\n", p);
+    const auto line = message.substr(p, next - p);
+    p = next + 2;
+    const auto colon = line.find(':');
+    if (colon == std::string::npos || line.find_first_of("\r\n") != std::string::npos)
+      return false;
+    const auto name = ToLower(line.substr(0, colon));
+    const auto value = Trim(line.substr(colon + 1));
+    if (name == "host")
+    {
+      if (haveHost || value != host)
+        return false;
+      haveHost = true;
+    }
+    if (name == "origin" || name == "transfer-encoding" || (name == "content-length" && value != "0"))
+      return false;
+    if (name == "range")
+    {
+      if (!request.range.empty() || value.rfind("bytes=", 0) != 0 || !SingleRange(value.substr(6)))
+        return false;
+      request.range = value.substr(6);
+    }
+  }
+  return haveHost;
+}
+
+struct PlaybackRelay::Server
+{
+  const std::string origin;
+  const ProxyAuth proxy;
+  int timeout;
+  std::function<void()> onRedirect;
+  std::string host;
+  Socket listener = CURL_SOCKET_BAD;
+  std::atomic<bool> stop{false};
+  std::thread worker;
+  std::mutex mutex;
+  struct Route
+  {
+    std::string url;
+    Clock::time_point lastUsed;
+    bool logo;
+    unsigned active = 0;
+  };
+  std::map<std::string, Route> routes;
+  std::map<std::string, std::string> logos;
+
+  Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice)
+      : origin(std::move(base)), proxy(std::move(auth)), timeout(seconds), onRedirect(std::move(notice))
+  {
+    if (!proxy.Enabled() || !proxy.Valid() || !SafeProxyUrl(origin, origin))
+      throw std::invalid_argument("Invalid relay settings");
+    // curl is initialized by the addon before opening any sockets.
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
+    int length = sizeof(address);
+#else
+    socklen_t length = sizeof(address);
+#endif
+    try
+    {
+      if (listener == CURL_SOCKET_BAD || !Nonblocking(listener) ||
+          bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+          getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) != 0 || listen(listener, 16) != 0)
+        throw std::runtime_error("Unable to bind the playback relay to loopback");
+      host = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+      worker = std::thread([this] { Run(); });
+    }
+    catch (...)
+    {
+      CloseSocket(listener);
+      throw;
+    }
+  }
+
+  void Stop()
+  {
+    stop = true;
+    if (worker.joinable())
+      worker.join();
+  }
+  ~Server()
+  {
+    Stop();
+    CloseSocket(listener);
+  }
+
+  void Expire()
+  {
+    const auto cutoff = Clock::now() - 5min;
+    for (auto it = routes.begin(); it != routes.end();)
+    {
+      const auto& route = it->second;
+      if (!route.logo && route.active == 0 && route.lastUsed < cutoff)
+        it = routes.erase(it);
+      else
+        ++it;
+    }
+  }
+
+  std::string Register(const std::string& url)
+  {
+    if (stop || !relay::AllowedMedia(url, origin))
+      return {};
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto prefix = "http://" + host + "/";
+    const bool logo = url.find(kLogos, 8) == url.find('/', 8);
+    if (logo)
+    {
+      const auto it = logos.find(url);
+      if (it != logos.end())
+        return prefix + it->second;
+      if (logos.size() >= 20000)
+        return {};
+    }
+    else
+    {
+      Expire();
+      if (routes.size() - logos.size() >= 256)
+        return {};
+    }
+    const std::string id = NewId();
+    if (!routes.emplace(id, Route{url, Clock::now(), logo}).second)
+      return {};
+    if (logo)
+      logos.emplace(url, id);
+    return prefix + id;
+  }
+
+  void Run() noexcept
+  try
+  {
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(12);
+    auto nextExpiry = Clock::now() + 30s;
+    while (!stop)
+    {
+      if (Clock::now() >= nextExpiry)
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        Expire();
+        nextExpiry = Clock::now() + 30s;
+      }
+      const int ready = WaitForSocketReady(listener, false, 200ms);
+      if (ready < 0)
+        break;
+      if (ready == 0)
+        continue;
+      sockaddr_in peer{};
+#ifdef _WIN32
+      int length = sizeof(peer);
+#else
+      socklen_t length = sizeof(peer);
+#endif
+      const auto client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
+      if (client == CURL_SOCKET_BAD)
+        continue;
+      jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
+                                [](auto& j) { return j.wait_for(0ms) == std::future_status::ready; }),
+                 jobs.end());
+      if (peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || jobs.size() >= 12 || !Nonblocking(client))
+      {
+        CloseSocket(client);
+        continue;
+      }
+      try
+      {
+        jobs.emplace_back(std::async(std::launch::async,
+                                     [this, client]
+                                     {
+                                       try
+                                       {
+                                         Serve(client);
+                                       }
+                                       catch (...)
+                                       { /* close on allocation or transport failure */
+                                       }
+                                       CloseSocket(client);
+                                     }));
+      }
+      catch (...)
+      {
+        CloseSocket(client);
+      }
+    }
+    // Futures join before the listener thread exits and before state is destroyed.
+  }
+  catch (...)
+  {
+    stop = true;
+  }
+
+  void Serve(Socket client)
+  {
+    const auto deadline = Clock::now() + 5s;
+    std::string message;
+    while (!stop && Clock::now() < deadline && message.size() < 16384)
+    {
+      const int ready = WaitForSocketReady(client, false, 200ms);
+      if (ready < 0)
+        return;
+      if (!ready)
+        continue;
+      char data[2048];
+      const auto n = recv(client, data, sizeof(data), 0);
+      if (n <= 0)
+        return;
+      message.append(data, n);
+      if (message.find("\r\n\r\n") != std::string::npos)
+        break;
+    }
+    relay::Request request;
+    std::string url;
+    bool logo = false;
+    if (relay::ParseRequest(message, host, request))
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto it = routes.find(request.id);
+      if (it != routes.end())
+      {
+        auto& route = it->second;
+        if (route.logo || route.active || route.lastUsed >= Clock::now() - 5min)
+        {
+          url = route.url;
+          logo = route.logo;
+          ++route.active;
+        }
+      }
+    }
+    if (url.empty())
+    {
+      constexpr char missing[] = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+      Send(client, missing, sizeof(missing) - 1, stop);
+      return;
+    }
+    try
+    {
+      Stream(client, url, request, logo);
+    }
+    catch (...)
+    {
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& route = routes.at(request.id);
+    --route.active;
+    route.lastUsed = Clock::now();
+  }
+
+  void Stream(Socket client, std::string url, const relay::Request& request, bool logo)
+  {
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+        curl_slist_append(nullptr, proxy.Header().c_str()), curl_slist_free_all);
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+    auto* curl = handle.get();
+    if (!curl || !headers)
+      return;
+    Transfer transfer{client, stop, curl, request.head};
+    if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get()) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, static_cast<long>(timeout)) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>(timeout)) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_NOBODY, request.head ? 1L : 0L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &Transfer::Write) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &transfer) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &Transfer::Header) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &transfer) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &Transfer::Progress) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+        (!request.range.empty() && curl_easy_setopt(curl, CURLOPT_RANGE, request.range.c_str()) != CURLE_OK))
+      return;
+    for (int hop = 0; hop <= 5 && !stop; ++hop)
+    {
+      if (!SafeProxyUrl(url, origin) || curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) != CURLE_OK)
+        break;
+      transfer.responseFields.clear();
+      auto res = curl_easy_perform(curl);
+      if (transfer.started || stop)
+        return;
+      long code = 0;
+      curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+      if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+      {
+        char* location = nullptr;
+        curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location);
+        if (!location || !SafeProxyUrl(location, origin))
+        {
+          if (!logo && !request.head && onRedirect)
+            onRedirect();
+          break;
+        }
+        url = location;
+        continue;
+      }
+      if ((res == CURLE_OK && (code == 200 || code == 206)) || code == 416 || code == 403 || code == 401 ||
+          code == 404 || code == 503)
+      {
+        transfer.Reply(code);
+        return;
+      }
+      break;
+    }
+    transfer.Reply(502);
+  }
+};
+
+PlaybackRelay::PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect)
+    : m_server(std::make_unique<Server>(std::move(origin), std::move(proxy), timeoutSeconds, std::move(onRedirect)))
+{
+}
+PlaybackRelay::~PlaybackRelay() = default;
+void PlaybackRelay::Stop()
+{
+  m_server->Stop();
+}
+std::string PlaybackRelay::Register(const std::string& url)
+{
+  return m_server->Register(url);
+}
+} // namespace dispatcharr

@@ -52,6 +52,7 @@
 #include <random>
 #include <new>
 #include <thread>
+#include <stdexcept>
 
 using json = nlohmann::json;
 
@@ -265,6 +266,22 @@ public:
     if (curl_slist* grown = curl_slist_append(m_list, header))
       m_list = grown;
   }
+  // Reinstall the complete list for each transfer, including reused recording handles.
+  // A failed append must not silently turn a protected request into a public one.
+  bool Install(CURL* curl, const ProxyAuth& proxy, const std::string& url, const std::string& origin)
+  {
+    if (proxy.Enabled())
+    {
+      if (!SafeProxyUrl(url, origin) || !proxy.Valid())
+        return false;
+      auto* grown = curl_slist_append(m_list, proxy.Header().c_str());
+      if (!grown)
+        return false;
+      m_list = grown;
+    }
+    return curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) == CURLE_OK &&
+           curl_easy_setopt(curl, CURLOPT_HTTPHEADER, m_list) == CURLE_OK;
+  }
   curl_slist* get() const
   {
     return m_list;
@@ -278,6 +295,13 @@ private:
 
 DispatcharrClient::DispatcharrClient(Config config) : m_config(std::move(config))
 {
+  if (Proxy().Enabled() && (!Proxy().Valid() || !m_config.verifySsl || !SafeProxyUrl(BaseUrl(), BaseUrl())))
+  {
+    kodi::QueueNotification(
+        QUEUE_ERROR, "",
+        "Reverse proxy authentication requires verified HTTPS, an X- header and a secret without spaces.");
+    throw std::invalid_argument("Invalid reverse proxy configuration");
+  }
   // The connection cache is NOT shared (found by the thirteenth hardening sweep, 2026-10-05): sharing
   // CURL_LOCK_DATA_CONNECT across threads crashes inside libcurl's own connection-cache code. It was
   // reproduced on the stock Ubuntu 24.04 libcurl 8.5.0 (a SEGV in curl_easy_perform) both through the
@@ -371,7 +395,9 @@ int DispatcharrClient::PerformWithSafeRedirects(void* curlPtr, const std::string
   std::string current = startUrl;
   for (int hop = 0;; ++hop)
   {
-    curl_easy_setopt(curl, CURLOPT_URL, current.c_str());
+    if ((Proxy().Enabled() && !SafeProxyUrl(current, BaseUrl())) ||
+        curl_easy_setopt(curl, CURLOPT_URL, current.c_str()) != CURLE_OK)
+      return static_cast<int>(CURLE_URL_MALFORMAT);
     const CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK)
       return static_cast<int>(res);
@@ -384,8 +410,9 @@ int DispatcharrClient::PerformWithSafeRedirects(void* curlPtr, const std::string
     curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location);
     const bool hasLocation = location && *location;
     std::string next = hasLocation ? std::string(location) : std::string();
-    const RedirectStep step = DecideRedirectStep(code, hop, kMaxRedirects, switchPostToGet, hasLocation,
-                                                 hasLocation && IsSafeRedirectTarget(current, next));
+    const RedirectStep step = DecideRedirectStep(
+        code, hop, kMaxRedirects, switchPostToGet, hasLocation,
+        hasLocation && (Proxy().Enabled() ? SafeProxyUrl(next, BaseUrl()) : IsSafeRedirectTarget(current, next)));
     if (step == RedirectStep::kReturnResponse)
       return static_cast<int>(res);
     if (step == RedirectStep::kRefuseUnsafe)
@@ -393,6 +420,12 @@ int DispatcharrClient::PerformWithSafeRedirects(void* curlPtr, const std::string
       // Not followed: the caller sees the 3xx itself, which every call site
       // already treats as a failure. Only hosts are logged -- a redirect's
       // query string can carry a token.
+      if (Proxy().Enabled())
+      {
+        kodi::Log(ADDON_LOG_WARNING, "pvr.dispatcharr-unofficial: refused unsafe reverse proxy redirect (HTTP %ld)",
+                  code);
+        return static_cast<int>(res);
+      }
       const UrlOrigin from = ParseUrlOrigin(current);
       const UrlOrigin to = ParseUrlOrigin(next);
       kodi::Log(ADDON_LOG_WARNING,
@@ -460,8 +493,11 @@ bool DispatcharrClient::Request(const std::string& method, const std::string& pa
   }
 
   BoundedStringSink responseSink{&responseBody, kMaxJsonResponseBytes};
-  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+  if (!headers.Install(curl, Proxy(), url, BaseUrl()))
+  {
+    error = "Could not set request headers";
+    return false;
+  }
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, BoundedWriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseSink);
   ApplyStandardCurlOptions(curl, GetCurlShare());
@@ -555,7 +591,7 @@ bool DispatcharrClient::Request(const std::string& method, const std::string& pa
   if (httpCode < 200 || httpCode >= 300)
   {
     error = "Dispatcharr returned HTTP " + std::to_string(httpCode) + ": " +
-            dispatcharr::SanitizeServerErrorBody(responseBody);
+            (Proxy().Enabled() ? "response omitted in proxy mode" : dispatcharr::SanitizeServerErrorBody(responseBody));
     if (errorBodyOut)
     {
       std::string ignoredParseError;
@@ -1084,17 +1120,31 @@ bool DispatcharrClient::GetXmlTvGuide(std::string& xmlOut, std::string& error, l
   // timeout, which overrides the standard one.
   ApplyStandardCurlOptions(curl, GetCurlShare());
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(m_config.timeoutSeconds * 4));
-  // Followed by curl, unlike the authenticated requests (RedirectPolicy.h): this one carries no credentials. Still
-  // bounded, and kept to HTTP(S): with no limit a redirect loop was followed until the timeout, and a redirect could
-  // send the request to any scheme the linked curl speaks (FTP by default).
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  CURLcode res;
+  CurlHeaderList guideHeaders;
+  if (Proxy().Enabled())
+  {
+    if (!guideHeaders.Install(curl, Proxy(), url, BaseUrl()))
+    {
+      error = "Could not set guide proxy header";
+      return false;
+    }
+    res = static_cast<CURLcode>(PerformWithSafeRedirects(curl, url, [&xmlOut]() { xmlOut.clear(); }, false));
+  }
+  else
+  {
+    // Followed by curl, unlike the authenticated requests (RedirectPolicy.h): this one carries no credentials. Still
+    // bounded, and kept to HTTP(S): with no limit a redirect loop was followed until the timeout, and a redirect could
+    // send the request to any scheme the linked curl speaks (FTP by default).
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
 #if LIBCURL_VERSION_NUM >= 0x075500
-  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 #else
-  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #endif
-  CURLcode res = curl_easy_perform(curl);
+    res = curl_easy_perform(curl);
+  }
   long httpCode = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
   curlHandle.reset();
@@ -1128,7 +1178,9 @@ bool DispatcharrClient::GetXmlTvGuide(std::string& xmlOut, std::string& error, l
     // address, remote access) gets a working login/channels/playback but
     // a silently empty guide, with nothing in this addon's own log
     // pointing at the real cause otherwise.
-    if (httpCode == 403)
+    if (Proxy().Enabled() && (httpCode == 401 || httpCode == 403))
+      error = "Guide access refused. Check the reverse proxy and Dispatcharr network access settings.";
+    else if (httpCode == 403)
       error = "Dispatcharr returned HTTP 403 for /output/epg -- this is usually Dispatcharr's own Network Access "
               "restriction, not a login/permission problem: check Settings -> Network Access -> \"M3U / EPG "
               "Endpoints\" on the Dispatcharr server (it defaults to local-network-only, unlike every other "
@@ -1227,7 +1279,9 @@ void DispatcharrClient::RunWarmHold(WarmHold& hold, const std::string& url, long
     }
     CURL* curl = curlHandle.get();
     ctx.curl = curl;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    CurlHeaderList warmHeaders;
+    if (!warmHeaders.Install(curl, Proxy(), url, BaseUrl()))
+      break;
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WarmUpWriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
     ApplyStandardCurlOptions(curl, GetCurlShare());
@@ -1672,8 +1726,8 @@ void DispatcharrClient::SendTimeshiftHeartbeat(const std::string& channelUuid, c
   uint8_t responseBuffer[1];
   FixedBufferSink responseSink{responseBuffer, 1, 0};
   std::string url = BaseUrl() + kTimeshiftPluginRunPath;
-  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+  if (!headers.Install(curl, Proxy(), url, BaseUrl()))
+    return;
   curl_easy_setopt(curl, CURLOPT_POST, 1L);
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, bodyStr.c_str());
   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(bodyStr.size()));
@@ -2729,9 +2783,8 @@ DispatcharrClient::HeadResult DispatcharrClient::Head(const std::string& url, lo
   if (!curl)
     return result;
   CurlHeaderList headers(AppendApiKeyHeaderIfPresent(nullptr, apiKey));
-  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-  if (headers.get())
-    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+  if (!headers.Install(curl.get(), Proxy(), url, BaseUrl()))
+    return result;
   curl_easy_setopt(curl.get(), CURLOPT_NOBODY, 1L);
   ApplyStandardCurlOptions(curl.get(), GetCurlShare());
   // Both bounds: without the connect one, a port that never answers waits out the whole request bound only because
@@ -2807,8 +2860,11 @@ bool DispatcharrClient::FetchRawInProgressPlaylist(const std::string& playlistUr
 
     playlistText.clear();
     BoundedStringSink playlistSink{&playlistText, kMaxPlaylistResponseBytes};
-    curl_easy_setopt(curl, CURLOPT_URL, playlistUrl.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    if (!headers.Install(curl, Proxy(), playlistUrl, BaseUrl()))
+    {
+      error = "Could not set playlist headers";
+      return false;
+    }
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, BoundedWriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &playlistSink);
     ApplyStandardCurlOptions(curl, GetCurlShare());
@@ -2943,8 +2999,8 @@ int64_t DispatcharrClient::ProbeSegmentByteSize(const std::string& segmentUrl, l
   CurlHeaderList headers(AppendApiKeyHeaderIfPresent(nullptr, sentKey));
 
   int64_t totalLength = -1;
-  curl_easy_setopt(curl, CURLOPT_URL, segmentUrl.c_str());
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+  if (!headers.Install(curl, Proxy(), segmentUrl, BaseUrl()))
+    return -1;
   curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, ContentLengthHeaderCallback);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &totalLength);
@@ -3931,8 +3987,8 @@ int DispatcharrClient::ReadInProgressRecordingStreamImpl(InProgressRecordingStre
         return 0;
       }
       FixedBufferSink sink{fetchedBytes.data(), static_cast<unsigned int>(segByteSize), 0};
-      curl_easy_setopt(curl, CURLOPT_URL, segUrl.c_str());
-      curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+      if (!headers.Install(curl, Proxy(), segUrl, BaseUrl()))
+        return -1;
       curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, FixedBufferWriteCallback);
       curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
       ApplyStandardCurlOptions(curl, GetCurlShare());
@@ -4272,8 +4328,11 @@ bool DispatcharrClient::OpenRecordingStream(int recordingId, int64_t& streamIdOu
     uint8_t discardBuffer[1];
     FixedBufferSink discardSink{discardBuffer, 1, 0};
     int64_t totalLength = -1;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    if (!headers.Install(curl, Proxy(), url, BaseUrl()))
+    {
+      error = "Could not set recording headers";
+      return false;
+    }
     curl_easy_setopt(curl, CURLOPT_RANGE, "0-0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, FixedBufferWriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &discardSink);
@@ -4418,8 +4477,8 @@ int DispatcharrClient::ReadRecordingStreamImpl(RecordingStreamState& st, uint8_t
 
     FixedBufferSink sink{buffer, size, 0, /*truncated=*/false, /*abortWhenFull=*/true};
     int64_t serverReportedTotal = -1;
-    curl_easy_setopt(curl, CURLOPT_URL, st.url.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    if (!headers.Install(curl, Proxy(), st.url, BaseUrl()))
+      return -1;
     curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, FixedBufferWriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
@@ -4922,6 +4981,11 @@ void DispatcharrClient::AbandonLiveTimeshiftOpen(const std::string& channelUuid,
 
 bool DispatcharrClient::OpenLiveTimeshiftStream(const std::string& channelUuid, std::string& error)
 {
+  if (Proxy().Enabled())
+  {
+    error = "Server-side timeshift uses a separate HTTP port. Select Off or Local for reverse proxy playback.";
+    return false;
+  }
   // A defensive gap found via a project-wide review: if Open() were ever
   // called again while a stream was already open (no live reproduction;
   // Kodi's own calling convention is assumed, not verified, to always
