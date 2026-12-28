@@ -47,7 +47,10 @@ jobs:
         if: matrix.task == 'glue'
         run: |
           PROXY_TEST=1 tests/glue/build.sh asan
-          timeout 45s python3 tests/glue/proxy_smoke.py build-glue/asan/proxy_harness
+          # Extract nginx without installing or starting a system service on the runner.
+          apt-get download nginx
+          dpkg-deb -x nginx_*.deb build-glue/nginx
+          timeout 65s python3 tests/glue/proxy_smoke.py build-glue/asan/proxy_harness build-glue/nginx/usr/sbin/nginx
           tests/glue/ci.sh
       - name: Cross-compile CoreELEC test package
         if: matrix.task == 'arm'

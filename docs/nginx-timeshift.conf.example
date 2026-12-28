@@ -1,0 +1,23 @@
+# Include in the existing Kodi HTTPS server. Supply $dispatcharr_proxy_secret
+# from the same private configuration as the other protected locations.
+location ^~ /timeshift/ {
+    access_log off;
+    # Nginx upstream errors can include the request URI and buffer token.
+    error_log /dev/null crit;
+    if ($dispatcharr_proxy_secret = "") { return 403; }
+    if ($http_x_dispatcharr_proxy != $dispatcharr_proxy_secret) { return 403; }
+    if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+
+    # Strip /timeshift/ and preserve the plugin's token and viewer_id query.
+    # On a modular installation the listener may be on celery:9192.
+    proxy_pass http://dispatcharr:9192/;
+    proxy_pass_request_headers off;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Range $http_range;
+    proxy_set_header If-None-Match $http_if_none_match;
+    proxy_cache off;
+    proxy_buffering off;
+    proxy_intercept_errors off;
+    add_header Cache-Control "private, no-store" always;
+}

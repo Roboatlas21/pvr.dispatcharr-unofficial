@@ -47,7 +47,10 @@ without guide data has none; open it from Kodi's Recordings list instead.
 3. **Set Buffer storage path (`storage_path`) to real, persistent storage** before using it -- left on the container's
    own unmapped filesystem, continuous rolling writes will fill up whatever's backing that (often a small cache volume)
    fast.
-4. **Publish the Buffer server port (`http_port`, default `9192`)** in your container config, the same way `9191`
+4. **For the fork's authenticated HTTPS mode**, [route /timeshift/ to the private plugin](../../docs/PROXY_TIMESHIFT.md).
+   Only the proxy needs to reach the buffer port, including on modular installs. Skip the port publishing steps below.
+
+   **For direct LAN clients only**, publish the Buffer server port (`http_port`, default `9192`) in your container config, the same way `9191`
    already is, with the same number as in the setting (on a modular install, below, on the Celery container). If they
    differ, the buffer starts but Kodi can't read it and says so in a notification. To check from the Kodi device,
    `curl -i http://<host>:9192/`: `404 Not Found` means it is reachable; "connection refused" or a hang means it is

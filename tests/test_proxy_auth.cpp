@@ -1,4 +1,5 @@
 #include "PlaybackRelay.h"
+#include "PluginUrlUtil.h"
 #include "WebSocketHandshake.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -35,6 +36,21 @@ TEST_CASE("Media routes bind to a verified origin and known Dispatcharr paths", 
   for (auto path : {"/api/accounts/", "/proxy/ts/stream/../secret", "/proxy/catchup/abc|x=y", "/proxy/ts/stream/a%2fb",
                     "/proxy/catchup/", "/api/channels/logos/xyz/cache/"})
     CHECK_FALSE(relay::AllowedMedia(origin + path, origin));
+}
+
+TEST_CASE("Timeshift binds the plugin token to the selected channel on the configured HTTPS mount", "[proxy]")
+{
+  const std::string origin = "https://[::1]:8443";
+  CHECK(BuildProxiedTimeshiftBaseUrl(origin, "a-7", "A_b-z0", "/a-7/") == origin + "/timeshift/a-7/");
+  for (const auto* bad : {"http://media:9192", "https://user@media", "https://media/other", "https://media?q=x"})
+    CHECK(BuildProxiedTimeshiftBaseUrl(bad, "a", "token", "/a/").empty());
+  for (const auto* bad : {"", "../", "/x", "a/b", "a%2fb", "a?b", "a#b", "a\\b", "a&x=y", "a\r\n"})
+  {
+    CHECK(BuildProxiedTimeshiftBaseUrl(origin, bad, "token", "/" + std::string(bad) + "/").empty());
+    CHECK(BuildProxiedTimeshiftBaseUrl(origin, "a", bad, "/a/").empty());
+  }
+  for (const auto* bad : {"/other/", "/a/../", "/a/%2e%2e/", "//evil/", "/a/?", "/a"})
+    CHECK(BuildProxiedTimeshiftBaseUrl(origin, "a", "token", bad).empty());
 }
 
 TEST_CASE("Loopback relay accepts only a registered id shape, exact Host and one range", "[proxy]")

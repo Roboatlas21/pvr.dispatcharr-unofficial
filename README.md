@@ -17,10 +17,10 @@ The upstream repository instructions below install the stock client and may repl
    name such as X-Dispatcharr-Proxy and **Reverse proxy secret** to its value. Use a long random
    printable ASCII token with no spaces. The field is masked. Protect Kodi settings and backups
    because the saved value is readable there.
-3. Choose **Off** or **Local** timeshift and use the Dispatcharr **Proxy** stream profile.
-   Server-side timeshift needs a separate plain HTTP port and is blocked in proxy mode. A redirect
-   to another host, port or protocol stops playback. The addon serves each registered stream to
-   the player over loopback. The upstream header never goes into a Kodi playback URL.
+3. Use the Dispatcharr **Proxy** stream profile. **Off** and **Local** use a loopback relay.
+   **Server-side** uses Kodi's PVR read and seek callbacks. It requires the Timeshift Buffer plugin,
+   an admin account and an [authenticated /timeshift/ route](docs/PROXY_TIMESHIFT.md) on the same
+   HTTPS endpoint. Keep the plugin port private. The proxy header stays out of Kodi playback URLs.
 4. Restart the client. Confirm anonymous requests are denied and test guide loading, live TV,
    DVR scheduling and seeking from outside the LAN. Dispatcharr's own network access checks
    still apply. Verify the address seen by the backend without opening it to the internet.
