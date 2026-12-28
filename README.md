@@ -1,5 +1,35 @@
 # pvr.dispatcharr-unofficial
 
+## Fork builds with reverse proxy authentication
+
+Use the **CoreELEC-proxy** artifact from a successful **Proxy builds** run on this branch.
+Extract the outer artifact once, then install the inner addon ZIP in Kodi. It has the same
+addon ID as upstream and replaces that installation. Back up the current ZIP and settings first.
+The upstream repository instructions below install the stock client and may replace this build.
+
+1. Configure a dedicated HTTPS endpoint with a trusted certificate. Require a separate random
+   secret in the same custom header on every route, including the WebSocket upgrade, guide,
+   streams, logos and recordings. Reject missing or wrong values before forwarding. Strip that
+   header upstream and keep it out of logs. Preserve Dispatcharr authentication, byte ranges
+   and WebSocket upgrades. Disable response buffering for live TV. Keep the backend private.
+2. In the client connection settings enter the proxy hostname and port, enable HTTPS and certificate
+   verification, and keep your Dispatcharr login. Set **Reverse proxy header name** to a dedicated
+   name such as X-Dispatcharr-Proxy and **Reverse proxy secret** to its value. Use a long random
+   printable ASCII token with no spaces. The field is masked. Protect Kodi settings and backups
+   because the saved value is readable there.
+3. Choose **Off** or **Local** timeshift and use the Dispatcharr **Proxy** stream profile.
+   Server-side timeshift needs a separate plain HTTP port and is blocked in proxy mode. A redirect
+   to another host, port or protocol stops playback. The addon serves each registered stream to
+   the player over loopback. The upstream header never goes into a Kodi playback URL.
+4. Restart the client. Confirm anonymous requests are denied and test guide loading, live TV,
+   DVR scheduling and seeking from outside the LAN. Dispatcharr's own network access checks
+   still apply. Verify the address seen by the backend without opening it to the internet.
+
+To change servers or disable this feature, clear both proxy fields and restart the client first.
+The next setup binds the credential to the new HTTPS origin. Local playback URLs can appear in
+debug logs and are valid on the device while active and for five minutes of inactivity. Cached
+logo URLs last for the client instance. Avoid sharing unredacted logs.
+
 **This is an unofficial, community-maintained addon.** It is not
 affiliated with, endorsed by, or supported by the
 [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) project, nor
