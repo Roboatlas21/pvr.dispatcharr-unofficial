@@ -30,7 +30,9 @@ The next setup binds the credential to the new HTTPS origin. Local playback URLs
 debug logs and normally expire after five idle minutes. The current catch-up URL survives a pause
 until the relay registers another programme or live stream, or the addon stops. One paused
 catch-up connection can also stay open while the player stops reading. Dispatcharr still
-controls the upstream session lifetime. Logo URLs last for the addon instance. Keep debug logs private.
+controls the upstream session lifetime. Channel logos and recording posters served by the relay reuse
+their local URLs throughout the addon session. Restarting the addon invalidates those URLs, so Kodi
+may download the artwork again. Keep debug logs private.
 
 **This is an unofficial, community-maintained addon.** It is not
 affiliated with, endorsed by, or supported by the
