@@ -74,8 +74,14 @@ static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& pro
   const auto first = relay.Register(url);
   assert(!first.empty());
   const auto artwork = base + "/api/channels/logos/7/cache/";
-  const auto logo = relay.Register(artwork);
-  assert(!logo.empty() && logo != first);
+  const auto logo = relay.ArtworkForKodi(artwork);
+  assert(!logo.empty() && logo != first && logo == relay.Register(artwork));
+  const std::string external = "https://images.example/api/channels/logos/7/cache/";
+  assert(relay.ArtworkForKodi(external) == external);
+  assert(relay.ArtworkForKodi(url) == url);
+  assert(relay.ArtworkForKodi(playback) == playback);
+  assert(relay.ArtworkForKodi(base + "/api/channels/logos/bad/cache/").empty());
+  assert(relay.Register(base + "?url=/api/channels/logos/7/cache/").empty());
   for (int i = 0; i < 300; ++i)
     assert(relay.Register(url) == first);
   assert(!relay.Register(playback).empty());
@@ -201,6 +207,8 @@ int main(int argc, char** argv)
       assert(local.find("http://127.0.0.1:") == 0 && local.find(config.proxy.value) == std::string::npos);
       if (url == playback)
         assert(relay.Register(playback) == local);
+      if (url == client.GetChannelLogoUrl(7))
+        assert(relay.ArtworkForKodi(base + "/api/channels/logos/7/cache/") == local);
       std::cout << local << std::endl;
     }
     std::string done;

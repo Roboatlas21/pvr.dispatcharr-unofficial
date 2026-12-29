@@ -305,8 +305,8 @@ bool relay::AllowedMedia(const std::string& url, const std::string& origin)
 {
   if (!SafeProxyUrl(url, origin))
     return false;
-  const auto pathAt = url.find('/', 8);
-  if (pathAt == std::string::npos)
+  const auto pathAt = url.find_first_of("/?", 8);
+  if (pathAt == std::string::npos || url[pathAt] != '/')
     return false;
   const auto path = url.substr(pathAt, url.find('?', pathAt) - pathAt);
   for (const std::string prefix : {"/proxy/ts/stream/", kCatchup, kLogos})
@@ -743,6 +743,14 @@ PlaybackRelay::~PlaybackRelay() = default;
 void PlaybackRelay::Stop()
 {
   m_server->Stop();
+}
+std::string PlaybackRelay::ArtworkForKodi(const std::string& url)
+{
+  // Metadata can contain external images or even playback URLs. Never register those as artwork.
+  const auto path = url.find_first_of("/?", 8);
+  if (path == std::string::npos || url.find(kLogos, path) != path || !IsSameOrigin(url, m_server->origin))
+    return url;
+  return Register(url); // Also checks the numeric logo ID and exact cache path.
 }
 std::string PlaybackRelay::Register(const std::string& url)
 {

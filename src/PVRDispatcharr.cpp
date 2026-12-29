@@ -4256,10 +4256,10 @@ catch (...)
   return PVR_ERROR_FAILED;
 }
 
-std::string PVRDispatcharr::LogoForKodi(int logoId) const
+std::string PVRDispatcharr::ArtworkForKodi(const std::string& fallback, int logoId) const
 {
-  const auto url = m_client.GetChannelLogoUrl(logoId);
-  return m_relay ? m_relay->Register(url) : url;
+  const auto url = logoId >= 0 ? m_client.GetChannelLogoUrl(logoId) : m_client.UrlForKodi(fallback);
+  return m_relay ? m_relay->ArtworkForKodi(url) : url;
 }
 
 PVR_ERROR PVRDispatcharr::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& results)
@@ -4285,7 +4285,7 @@ try
     channel.SetSubChannelNumber(static_cast<unsigned int>(dispatcharr::SubChannelNumber(ch.channelNumber)));
     channel.SetChannelName(ch.name);
     if (ch.logoId >= 0)
-      channel.SetIconPath(LogoForKodi(ch.logoId));
+      channel.SetIconPath(ArtworkForKodi({}, ch.logoId));
     channel.SetIsHidden(false);
     // Confirmed live (2026-09-14): this was never set, so Kodi's own
     // "hasarchive" (JSON-RPC PVR.GetChannels/PVR.GetChannelDetails, and
@@ -4716,7 +4716,7 @@ try
     if (const dispatcharr::EpgEntryExtras* extras = entry.extras.Get())
     {
       if (!extras->iconPath.empty())
-        tag.SetIconPath(m_client.UrlForKodi(extras->iconPath));
+        tag.SetIconPath(ArtworkForKodi(extras->iconPath));
       if (!extras->cast.empty())
         tag.SetCast(extras->cast);
       if (!extras->director.empty())
@@ -5109,8 +5109,7 @@ try
     recording.SetPlot(rec.description);
     // The cached copy on Dispatcharr is preferred over the programme's external address (one server for the device to
     // reach, and the image is already fetched); the external address stands in only when no logo was made for it.
-    const std::string poster =
-        rec.posterLogoId >= 0 ? LogoForKodi(rec.posterLogoId) : m_client.UrlForKodi(rec.posterUrl);
+    const std::string poster = ArtworkForKodi(rec.posterUrl, rec.posterLogoId);
     if (!poster.empty())
       recording.SetThumbnailPath(poster);
     // The same rule as the guide entry the recording came from (a season of 0 is a real one, an episode needs a

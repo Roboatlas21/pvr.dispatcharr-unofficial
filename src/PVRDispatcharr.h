@@ -932,7 +932,7 @@ private:
 
   dispatcharr::DispatcharrClient m_client;
   std::unique_ptr<dispatcharr::PlaybackRelay> m_relay;
-  std::string LogoForKodi(int logoId) const;
+  std::string ArtworkForKodi(const std::string& fallback, int logoId = -1) const;
 
   std::mutex m_dataMutex;
   // Serialize the fetch-and-commit part of EnsureChannelsLoaded()/
