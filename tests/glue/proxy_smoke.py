@@ -1,4 +1,4 @@
-"""Run proxy_harness against a verified TLS origin and a second forbidden port."""
+"""Run proxy_harness against a verified TLS origin with separate HTTP and HTTPS traps."""
 
 import base64
 import hashlib
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -31,7 +32,8 @@ stopped = []
 conditional = []
 ranges = []
 hits = []
-blocked = []
+direct_http = threading.Event()
+redirect_https = threading.Event()
 errors = []
 
 
@@ -56,7 +58,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         manifests[channel] = manifests.get(channel, 0) + 1
         result = {
             "status": "ok",
-            "http_port": forbidden.server_port,
+            "http_port": http_trap.server_port,
             "segment_route_prefix": f"/{channel}/" if channel != "escape" else "/../api/",
             "segments": [
                 {
@@ -87,7 +89,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if action == "start_buffer":
             viewers[channel] = params["viewer_id"]
             self.check(len(viewers[channel]) == 16, "missing viewer")
-            result.update(http_port=forbidden.server_port, playlist_route=f"/{channel}/live.m3u8", access_token=TOKEN)
+            result.update(http_port=http_trap.server_port, playlist_route=f"/{channel}/live.m3u8", access_token=TOKEN)
             if channel != "fallback":
                 result.update(segment_route_prefix=f"/{channel}/", manifest_route_name="manifest.json")
         else:
@@ -106,8 +108,11 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         return self.reply(200, json.dumps({"success": True, "result": result}).encode())
 
     def do_GET(self):
-        if self.server is forbidden:
-            blocked.append(self.path)
+        if self.server is http_trap:
+            direct_http.set()
+            return self.reply(403)
+        if self.server is https_trap:
+            redirect_https.set()
             return self.reply(403)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         secret = self.headers.get("X-Dispatcharr-Proxy")
@@ -116,7 +121,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.check(self.headers.get_all("X-Dispatcharr-Proxy") == [SECRET], "missing or duplicate proxy credential")
         path = urlsplit(self.path).path
         hits.append(path)
-        redirect = f"https://127.0.0.1:{forbidden.server_port}/blocked"
+        redirect = f"https://127.0.0.1:{https_trap.server_port}/blocked"
         if path == "/api/plugins/plugins/timeshift_buffer/run/":
             return self.plugin(body)
         if path.startswith("/timeshift/"):
@@ -292,6 +297,11 @@ def pause_open_get(url):
         conn.close()
 
 
+def check_traps():
+    assert not direct_http.is_set(), "client contacted the plugin's HTTP port directly"
+    assert not redirect_https.is_set(), "client followed a redirect to another HTTPS origin"
+
+
 def run():
     env = dict(os.environ, PROXY_TEST_CERT=str(cert), GLUE_LOG="1")
     with (
@@ -360,7 +370,8 @@ def run():
             assert SECRET not in log and TOKEN not in log and "rejected-test-value" not in log
             print(log)
         assert proc.returncode == 0
-    assert not blocked and not errors, (blocked, errors)
+    check_traps()
+    assert not errors, errors
     assert stopped == ["test", "fallback", "gone", "redirect", "denied", "escape", "unsafe"]
     assert buffer_lost.is_set()
     print("Verified live route reuse, expiry, catch-up release and the 256-route limit.")
@@ -375,7 +386,7 @@ def run():
     ]
     assert hits.count("/output/epg") == 2
     assert hits.count("/api/channels/recordings/1/file/") >= 2
-    print(f"Verified {len(hits)} protected requests. No requests reached the other origin.")
+    print(f"Verified {len(hits)} protected requests. No direct HTTP requests or cross-origin HTTPS redirects followed.")
 
 
 def check_nginx(binary):
@@ -455,7 +466,16 @@ def check_nginx(binary):
     print("Verified nginx timeshift mount, access checks, query, headers, ranges and cache policy.")
 
 
-with tempfile.TemporaryDirectory() as tmp:
+def serve(stack, tls=None):
+    server = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream))
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return server
+
+
+with tempfile.TemporaryDirectory() as tmp, ExitStack() as servers:
     cert, key = Path(tmp) / "proxy.pem", Path(tmp) / "key.pem"
     subprocess.run(
         [
@@ -481,10 +501,10 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
-    forbidden, origin = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream) for _ in range(2)]
-    for server in (forbidden, origin):
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    # The plugin advertises plain HTTP. A TLS-only trap would reject a direct request before do_GET.
+    http_trap = serve(servers)
+    https_trap = serve(servers, context)
+    origin = serve(servers, context)
     if len(sys.argv) > 2:
         check_nginx(sys.argv[2])
     run()
