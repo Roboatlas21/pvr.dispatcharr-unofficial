@@ -583,7 +583,12 @@ int main(int argc, char** argv)
       }
       return false;
     };
-    std::ofstream(pending) << origin;
+    // An interrupted first write of port 44300 can end at an otherwise valid 443.
+    set("port", "443");
+    std::ofstream(pending, std::ios::binary) << "https://127.0.0.1:443";
+    if (accepted() || std::filesystem::exists(path) || !std::filesystem::exists(pending))
+      FAIL("a truncated port authorized a different destination");
+    std::ofstream(pending, std::ios::binary) << origin << '\n';
     set("port", g_port == 443 ? "8443" : "443");
     if (accepted() || std::filesystem::exists(path) || !std::filesystem::exists(pending))
       FAIL("an interrupted proxy binding was overwritten for a different server");
@@ -608,7 +613,7 @@ int main(int argc, char** argv)
     {
       std::ifstream saved(path, std::ios::binary);
       const std::string storedOrigin{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
-      if (!saved || storedOrigin != origin || std::filesystem::exists(pending))
+      if (!saved || storedOrigin != origin + '\n' || std::filesystem::exists(pending))
         FAIL("fresh binding did not persist the expected origin");
     }
     if (!accepted())
@@ -618,14 +623,17 @@ int main(int argc, char** argv)
     set("port", "443");
     if (accepted())
       FAIL("a different saved proxy destination was accepted");
-    std::ofstream(path) << "https://MEDIA.example:443";
-    std::ofstream(pending) << "https://Media.Example:443";
+    std::ofstream(path, std::ios::binary) << "https://media.example:443";
+    if (accepted())
+      FAIL("an unterminated saved binding was accepted");
+    std::ofstream(path, std::ios::binary) << "https://MEDIA.example:443\n";
+    std::ofstream(pending, std::ios::binary) << "https://Media.Example:443\n";
     if (!accepted() || std::filesystem::exists(pending))
       FAIL("hostname case prevented recovery of a matching proxy binding");
     for (const auto* invalid : {"https://media.example", "https://media.example:443/", "https://media.example:8443",
                                 "http://media.example:443", "https://other.example:443"})
     {
-      std::ofstream(pending) << invalid;
+      std::ofstream(pending, std::ios::binary) << invalid << '\n';
       if (accepted())
         FAIL("a partial, malformed or mismatched proxy binding was accepted");
     }
