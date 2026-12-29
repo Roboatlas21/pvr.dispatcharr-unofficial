@@ -37,6 +37,12 @@ redirect_https = threading.Event()
 errors = []
 
 
+def plugin_payload(**fields):
+    # A reflected credential is visible only after JSON decoding.
+    escaped = f"\\u{ord(SECRET[0]):04x}" + SECRET[1:]
+    return json.dumps(fields).replace(SECRET, escaped).encode()
+
+
 class Upstream(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -84,12 +90,14 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             # Both the old 200 envelope and Dispatcharr 0.34's 500 can carry decoded errors.
             outer = channel == "escaped-error"
             result = {"status": "error", "retryable": True, "message": SECRET}
-            payload = json.dumps({"success": not outer, "result": result, "error": SECRET})
-            return self.reply(500 if outer else 200, payload.replace(SECRET, r"\u0070" + SECRET[1:]).encode())
+            return self.reply(500 if outer else 200, plugin_payload(success=not outer, result=result, error=SECRET))
         if action == "start_buffer":
             viewers[channel] = params["viewer_id"]
             self.check(len(viewers[channel]) == 16, "missing viewer")
             result.update(http_port=http_trap.server_port, playlist_route=f"/{channel}/live.m3u8", access_token=TOKEN)
+            if channel == "test":
+                # A successful start logs the plugin message. The log checks below must still pass.
+                result["message"] = f"started with {SECRET}"
             if channel != "fallback":
                 result.update(segment_route_prefix=f"/{channel}/", manifest_route_name="manifest.json")
         else:
@@ -105,7 +113,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 stopped.append(channel)
             else:
                 self.check(action == "heartbeat", "unexpected action")
-        return self.reply(200, json.dumps({"success": True, "result": result}).encode())
+        return self.reply(200, plugin_payload(success=True, result=result))
 
     def do_GET(self):
         if self.server is http_trap:
