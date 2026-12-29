@@ -35,9 +35,15 @@ The next setup binds the credential to the new HTTPS origin. Local playback URLs
 debug logs and normally expire after five idle minutes. The current catch-up URL survives a pause
 until the relay registers another programme or live stream, or the addon stops. One paused
 catch-up connection can also stay open while the player stops reading. Dispatcharr still
-controls the upstream session lifetime. Channel logos and recording posters served by the relay reuse
-their local URLs throughout the addon session. Restarting the addon invalidates those URLs, so Kodi
-may download the artwork again. Keep debug logs private.
+controls the upstream session lifetime. Keep debug logs private.
+
+**Artwork after a restart.** The relay reuses local URLs for protected channel logos, recording
+posters and guide images during one addon session. Restarting invalidates those URLs. Kodi gets
+fresh URLs when it refreshes the listings. [Kodi 21 stores the guide image URL](https://github.com/xbmc/xbmc/blob/21.3-Omega/xbmc/pvr/epg/EpgDatabase.cpp#L1146-L1166),
+so an old programme that has left the XMLTV feed can lose its image if Kodi never cached it.
+The addon does not keep a second copy of protected images on disk. For artwork that needs to
+outlive the listing, use stable, independently accessible image URLs in the XMLTV feed. Keep the
+proxy secret out of those URLs.
 
 **This is an unofficial, community-maintained addon.** It is not
 affiliated with, endorsed by, or supported by the
