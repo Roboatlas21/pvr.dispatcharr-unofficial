@@ -175,6 +175,7 @@ struct Transfer
   bool head;
   const CatchupPause& pause;
   bool started = false;
+  bool closeDelimited = false;
   size_t discarded = 0;
   // Only these bounded, validated fields can be sent to the player. Removing a
   // key discards any saved value and prevents a later header from restoring it.
@@ -198,10 +199,15 @@ struct Transfer
     if (status == 200 || status == 206 || status == 416)
     {
       const bool emptyRangeError = status == 416 && !head;
+      // Track the framing actually sent to Kodi. A Connection option can remove the upstream length.
+      closeDelimited = !head && !emptyRangeError;
       for (const auto& [name, value] : responseFields)
       {
-        if (!value.empty() && !(emptyRangeError && name == "content-length"))
-          reply += name + ": " + value + "\r\n";
+        if (value.empty() || (emptyRangeError && name == "content-length"))
+          continue;
+        if (name == "content-length")
+          closeDelimited = false;
+        reply += name + ": " + value + "\r\n";
       }
       // This length describes our own empty response, independent of the upstream body.
       if (emptyRangeError)
@@ -496,6 +502,20 @@ struct PlaybackRelay::Server
       // return the same retained URL, regardless of which one the player uses.
       if (catchup && !currentCatchup.empty() && routes.at(currentCatchup).url == url)
         return prefix + currentCatchup;
+      if (!catchup)
+      {
+        // Repeated Kodi probes of one live URL share a slot, even at capacity.
+        const auto now = routeNow();
+        for (auto& [id, route] : routes)
+        {
+          if (!route.logo && route.url == url && !Expired(id, route, now))
+          {
+            route.lastUsed = now;
+            currentCatchup.clear();
+            return prefix + id;
+          }
+        }
+      }
       Expire();
       if (routes.size() - logos.size() >= 256)
         return {};
@@ -676,7 +696,16 @@ struct PlaybackRelay::Server
       transfer.responseFields.clear();
       auto res = curl_easy_perform(curl);
       if (transfer.started || stop)
+      {
+        // Without a length, a normal close tells the player the entire stream arrived.
+        // Reset only an interrupted close-delimited response. The worker owns the close.
+        if (transfer.closeDelimited && res != CURLE_OK && !stop)
+        {
+          const linger reset{1, 0};
+          setsockopt(client, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
+        }
         return;
+      }
       long code = 0;
       curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
       if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)

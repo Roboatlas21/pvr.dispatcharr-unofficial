@@ -20,6 +20,7 @@ SECRET = "proxy-test-canary"
 DATA = b"0123456789"
 PROGRAMME = bytes(range(251)) * 65536
 programme_sent = threading.Event()
+first_chunk_read = threading.Event()
 buffer_lost = threading.Event()
 TOKEN = "buffer_canary-12"
 ETAG = '"revision-1"'
@@ -178,6 +179,20 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             self.check(self.headers.get("X-API-Key") == "test-dvr", "lost recording API key")
         else:
             self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "player header copied")
+        if path == "/proxy/ts/stream/recover":
+            # Send a complete first chunk, then truncate the upstream response on the first GET.
+            # The player must have read the media before the origin disconnects.
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(f"{len(DATA):x}\r\n".encode() + DATA + b"\r\n")
+            if hits.count(path) == 1:
+                self.check(first_chunk_read.wait(5), "player did not receive the first chunk")
+            else:
+                self.wfile.write(b"0\r\n\r\n")
+            return
         if path.startswith("/proxy/catchup/"):
             self.check(self.path.endswith("session_id=archive"), "lost catch-up session")
             if self.command == "GET" and "Range" not in self.headers:
@@ -234,6 +249,28 @@ def request(url, method="GET", *, expected_headers=None, **headers):
         conn.close()
 
 
+def check_interrupted_stream(url):
+    parsed = urlsplit(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=8)
+    try:
+        conn.request("GET", parsed.path)
+        response = conn.getresponse()
+        assert response.status == 200 and response.getheader("Content-Length") is None
+        assert response.read(len(DATA)) == DATA
+        first_chunk_read.set()
+        try:
+            response.read(1)
+        except ConnectionResetError:
+            pass
+        else:
+            raise AssertionError("interrupted live response appeared to finish normally")
+    finally:
+        conn.close()
+    # A new GET to the same relay URL should stream normally when service returns.
+    assert request(url, expected_headers={"Content-Length": None})[:2] == (200, DATA)
+    print("Verified a mid-stream reset and successful playback on the next GET.")
+
+
 def pause_open_get(url):
     """Keep the original GET open without draining it past the normal 15-second send deadline."""
     parsed = urlsplit(url)
@@ -269,9 +306,10 @@ def run():
         ) as proc,
     ):
         try:
-            urls = [proc.stdout.readline().strip() for _ in range(5)]
+            urls = [proc.stdout.readline().strip() for _ in range(6)]
             assert all(urls), "helper exited before registration"
-            live, redirect, hop, archive, logo = urls
+            live, redirect, hop, recover, archive, logo = urls
+            check_interrupted_stream(recover)
             assert "archive" not in archive
             assert request(live, Authorization="unused")[:2] == (200, DATA)
             # A nominated Range must not reach the TLS server. The relay still adds its own proxy credential.
@@ -325,6 +363,7 @@ def run():
     assert not blocked and not errors, (blocked, errors)
     assert stopped == ["test", "fallback", "gone", "redirect", "denied", "escape", "unsafe"]
     assert buffer_lost.is_set()
+    print("Verified live route reuse, expiry, catch-up release and the 256-route limit.")
     print("Verified listener retry delay and a single restart notice for a lost buffer without a playlist probe.")
     assert "test" in conditional
     for channel in ("test", "fallback", "redirect", "denied"):
