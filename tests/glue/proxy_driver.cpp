@@ -103,6 +103,12 @@ static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& pro
   // Artwork keeps its identity for the session, even after live routes expire.
   assert(relay.Register(artwork) == logo);
   assert(!relay.Register(playback).empty());
+  relay.Stop();
+  assert(relay.ArtworkForKodi(artwork).empty());
+  PlaybackRelay restarted(base, proxy, 5, {}, RouteTime);
+  const auto refreshed = restarted.ArtworkForKodi(artwork);
+  assert(!refreshed.empty() && refreshed != artwork && refreshed != logo);
+  assert(restarted.ArtworkForKodi(external) == external);
 }
 
 int main(int argc, char** argv)
