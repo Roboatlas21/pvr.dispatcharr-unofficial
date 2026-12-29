@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Cross-build a test zip using the matching CoreELEC release's manifest and the pinned Kodi SDK.
 set -euo pipefail
+# Local test builds use revision 100. CI starts at 101.
+run_number=${GITHUB_RUN_NUMBER:-0}
+if [[ ! $run_number =~ ^[0-9]+$ ]]; then
+  echo "GITHUB_RUN_NUMBER must be a decimal integer" >&2
+  exit 1
+fi
+revision=$((100 + 10#$run_number))
+: "${KODI_INCLUDE:?Set KODI_INCLUDE to the matching Kodi dev-kit include directory}"
 id=pvr.dispatcharr-unofficial
 line=$(awk '/^  KODI_BRANCH:/ {print $2}' .github/workflows/build.yml)
 case "$line" in
@@ -29,7 +37,6 @@ url="https://github.com/BruiserBrody17/$id/releases/download/$version-$line/addo
 curl -fsSL --retry 3 "$url" -o "$out/manifest.source"
 echo "$digest  $out/manifest.source" | sha256sum -c -
 unzip -p "$out/manifest.source" "$id/addon.xml" > "$out/$id/addon.xml"
-revision=$((100 + GITHUB_RUN_NUMBER))
 sed -i -e "s/version=\"$version.1\"/version=\"$version.$revision\"/" \
   -e 's/Client (Unofficial)/Client (Proxy test)/' -e 's#<platform/>#<platform>linux</platform>#' "$out/$id/addon.xml"
 grep -F "version=\"$version.$revision\"" "$out/$id/addon.xml"
@@ -48,8 +55,8 @@ cd "$out"
 so="$id/$id.so.$version"
 "$CXX" -shared -pthread -Wl,-z,defs -Wl,-soname,"$id.so.$version" -o "$so" obj/*.o -L. -lcurl -latomic
 "$triplet-strip" --strip-unneeded "$so"
-readelf -h -d "$so"
-nm -D "$so" | grep ' ADDON_Create$'
+"$triplet-readelf" -h -d "$so"
+"$triplet-nm" -D "$so" | grep ' ADDON_Create$'
 archive="addon-$id-$version.$revision-proxy-$line-$arch.zip"
 zip -qr "$archive" "$id"
 cd ..
