@@ -583,25 +583,33 @@ int main(int argc, char** argv)
       }
       return false;
     };
+    const auto containsExactly = [](const std::string& file, const std::string& expected)
+    {
+      std::ifstream input(file, std::ios::binary);
+      const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+      return input && bytes == expected;
+    };
+    const auto record = origin + '\n';
     // An interrupted first write of port 44300 can end at an otherwise valid 443.
     set("port", "443");
-    std::ofstream(pending, std::ios::binary) << "https://127.0.0.1:443";
-    if (accepted() || std::filesystem::exists(path) || !std::filesystem::exists(pending))
-      FAIL("a truncated port authorized a different destination");
-    std::ofstream(pending, std::ios::binary) << origin << '\n';
+    const std::string truncated = "https://127.0.0.1:443";
+    std::ofstream(pending, std::ios::binary) << truncated;
+    if (accepted() || std::filesystem::exists(path) || !containsExactly(pending, truncated))
+      FAIL("a truncated binding was accepted or modified");
+    std::ofstream(pending, std::ios::binary) << record;
     set("port", g_port == 443 ? "8443" : "443");
-    if (accepted() || std::filesystem::exists(path) || !std::filesystem::exists(pending))
+    if (accepted() || std::filesystem::exists(path) || !containsExactly(pending, record))
       FAIL("an interrupted proxy binding was overwritten for a different server");
     set("port", std::to_string(g_port));
     g_refuseRename = 2;
-    if (accepted())
-      FAIL("a failed recovery authorized proxy requests");
+    if (accepted() || std::filesystem::exists(path) || !containsExactly(pending, record))
+      FAIL("a failed recovery accepted or modified the binding");
     g_refuseRename = 0;
-    if (!accepted() || !std::filesystem::exists(path) || std::filesystem::exists(pending))
+    if (!accepted() || !containsExactly(path, record) || std::filesystem::exists(pending))
       FAIL("could not recover the matching origin");
     std::ofstream(pending) << "partial";
-    if (accepted())
-      FAIL("conflicting proxy bindings were accepted");
+    if (accepted() || !containsExactly(path, record) || !containsExactly(pending, "partial"))
+      FAIL("conflicting proxy bindings were accepted or modified");
     set("proxy_header_name", "");
     set("proxy_header_value", "");
     if (!accepted() || std::filesystem::exists(path) || std::filesystem::exists(pending))
@@ -610,22 +618,18 @@ int main(int argc, char** argv)
     set("proxy_header_value", "proxy-test-canary");
     if (!accepted())
       FAIL("failed to create a fresh binding");
-    {
-      std::ifstream saved(path, std::ios::binary);
-      const std::string storedOrigin{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
-      if (!saved || storedOrigin != origin + '\n' || std::filesystem::exists(pending))
-        FAIL("fresh binding did not persist the expected origin");
-    }
+    if (!containsExactly(path, record) || std::filesystem::exists(pending))
+      FAIL("fresh binding did not persist the expected origin");
     if (!accepted())
       FAIL("failed to reload a fresh binding");
 
     set("host", "media.example");
     set("port", "443");
-    if (accepted())
-      FAIL("a different saved proxy destination was accepted");
+    if (accepted() || !containsExactly(path, record) || std::filesystem::exists(pending))
+      FAIL("a different saved proxy destination was accepted or modified");
     std::ofstream(path, std::ios::binary) << "https://media.example:443";
-    if (accepted())
-      FAIL("an unterminated saved binding was accepted");
+    if (accepted() || !containsExactly(path, "https://media.example:443") || std::filesystem::exists(pending))
+      FAIL("an unterminated saved binding was accepted or modified");
     std::ofstream(path, std::ios::binary) << "https://MEDIA.example:443\n";
     std::ofstream(pending, std::ios::binary) << "https://Media.Example:443\n";
     if (!accepted() || std::filesystem::exists(pending))
@@ -633,9 +637,10 @@ int main(int argc, char** argv)
     for (const auto* invalid : {"https://media.example", "https://media.example:443/", "https://media.example:8443",
                                 "http://media.example:443", "https://other.example:443"})
     {
-      std::ofstream(pending, std::ios::binary) << invalid << '\n';
-      if (accepted())
-        FAIL("a partial, malformed or mismatched proxy binding was accepted");
+      const auto rejected = std::string(invalid) + '\n';
+      std::ofstream(pending, std::ios::binary) << rejected;
+      if (accepted() || !containsExactly(pending, rejected) || !containsExactly(path, "https://MEDIA.example:443\n"))
+        FAIL("a partial, malformed or mismatched proxy binding was accepted or modified");
     }
     g_throwOnSetting = nullptr;
     curl_global_cleanup();
