@@ -25,6 +25,11 @@ The upstream repository instructions below install the stock client and may repl
    DVR scheduling and seeking from outside the LAN. Dispatcharr's own network access checks
    still apply. Verify the address seen by the backend without opening it to the internet.
 
+**Upgrading from earlier proxy test builds** requires a one-time reset. Older builds saved the server
+address without an end marker, so the client cannot distinguish it from an interrupted write. Clear
+both proxy fields and restart the client. Confirm the HTTPS hostname and port, re-enter both proxy
+fields and restart again. Keep the proxy's access checks enabled during this process.
+
 To change servers or disable this feature, clear both proxy fields and restart the client first.
 The next setup binds the credential to the new HTTPS origin. Local playback URLs can appear in
 debug logs and normally expire after five idle minutes. The current catch-up URL survives a pause

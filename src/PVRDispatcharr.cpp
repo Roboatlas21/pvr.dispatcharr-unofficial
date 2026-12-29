@@ -1132,13 +1132,13 @@ static bool CheckProxyBinding(const std::string& origin)
     return removedPending && removedSaved;
   }
 
-  // The client already validated this HTTPS origin. Fold ASCII case but require the whole stored origin,
-  // including the explicit port. Parsing a partial file could silently supply a missing default port.
-  const auto canonical = ToLower(origin);
-  const auto matches = [&canonical](const std::string& file)
+  // The validated HTTPS origin cannot contain a newline. Require the terminator even for old files:
+  // a write interrupted after ":443" could have been saving ":44300". Never infer the missing bytes.
+  const auto record = ToLower(origin) + '\n';
+  const auto matches = [&record](const std::string& file)
   {
     std::string owner;
-    return ReadStateFile(file, owner) && ToLower(std::move(owner)) == canonical;
+    return ReadStateFile(file, owner) && ToLower(std::move(owner)) == record;
   };
   if (saved && !matches(path))
     return false;
@@ -1153,7 +1153,7 @@ static bool CheckProxyBinding(const std::string& origin)
   }
   else if (saved)
     return true;
-  else if (!SaveStateFile(binding, canonical))
+  else if (!SaveStateFile(binding, record))
     return false;
   return matches(path);
 }
@@ -1167,8 +1167,8 @@ void PVRDispatcharr::Initialise()
     if (proxy.Enabled())
     {
       kodi::QueueNotification(QUEUE_ERROR, "",
-                              "Check reverse proxy header, verified HTTPS and server. To change servers, clear both "
-                              "proxy settings and restart first.");
+                              "Check the proxy settings and verified HTTPS server. To reset an old or mismatched "
+                              "binding, clear both proxy fields and restart before entering them again.");
       throw std::invalid_argument("Invalid or mismatched reverse proxy settings");
     }
     kodi::QueueNotification(QUEUE_WARNING, "",

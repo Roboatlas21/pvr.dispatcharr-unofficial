@@ -377,6 +377,7 @@ def run():
             log = captured.read()
             assert SECRET not in log and TOKEN not in log and "rejected-test-value" not in log
             print(log)
+            assert "runtime error:" not in log, "UBSan reported undefined behavior in the proxy harness"
         assert proc.returncode == 0
     check_traps()
     assert not errors, errors
