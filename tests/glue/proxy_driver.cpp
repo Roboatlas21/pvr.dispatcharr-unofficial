@@ -73,6 +73,9 @@ static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& pro
   const auto url = base + "/proxy/ts/stream/one?output_format=mpegts";
   const auto first = relay.Register(url);
   assert(!first.empty());
+  const auto artwork = base + "/api/channels/logos/7/cache/";
+  const auto logo = relay.Register(artwork);
+  assert(!logo.empty() && logo != first);
   for (int i = 0; i < 300; ++i)
     assert(relay.Register(url) == first);
   assert(!relay.Register(playback).empty());
@@ -91,6 +94,8 @@ static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& pro
   pausedMinutes += 6;
   const auto replacement = relay.Register(url);
   assert(!replacement.empty() && replacement != first);
+  // Artwork keeps its identity for the session, even after live routes expire.
+  assert(relay.Register(artwork) == logo);
   assert(!relay.Register(playback).empty());
 }
 

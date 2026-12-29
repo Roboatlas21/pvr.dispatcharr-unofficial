@@ -652,6 +652,22 @@ int main(int argc, char** argv)
     }
     if (!accepted())
       FAIL("failed to reload a fresh binding");
+
+    set("host", "media.example");
+    set("port", "443");
+    if (accepted())
+      FAIL("a different saved proxy destination was accepted");
+    std::ofstream(path) << "https://MEDIA.example:443";
+    std::ofstream(pending) << "https://Media.Example:443";
+    if (!accepted() || std::filesystem::exists(pending))
+      FAIL("hostname case prevented recovery of a matching proxy binding");
+    for (const auto* invalid : {"https://media.example", "https://media.example:443/", "https://media.example:8443",
+                                "http://media.example:443", "https://other.example:443"})
+    {
+      std::ofstream(pending) << invalid;
+      if (accepted())
+        FAIL("a partial, malformed or mismatched proxy binding was accepted");
+    }
     g_throwOnSetting = nullptr;
     curl_global_cleanup();
     printf("RESULT fails=%d\n", g_fail.load());

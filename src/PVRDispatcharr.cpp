@@ -1132,12 +1132,19 @@ static bool CheckProxyBinding(const std::string& origin)
     return removedPending && removedSaved;
   }
 
-  std::string owner;
-  if (saved && (!ReadStateFile(path, owner) || owner != origin))
+  // The client already validated this HTTPS origin. Fold ASCII case but require the whole stored origin,
+  // including the explicit port. Parsing a partial file could silently supply a missing default port.
+  const auto canonical = ToLower(origin);
+  const auto matches = [&canonical](const std::string& file)
+  {
+    std::string owner;
+    return ReadStateFile(file, owner) && ToLower(std::move(owner)) == canonical;
+  };
+  if (saved && !matches(path))
     return false;
   if (interrupted)
   {
-    if (!ReadStateFile(pending, owner) || owner != origin)
+    if (!matches(pending))
       return false;
     if (saved)
       return kodi::vfs::DeleteFile(pending);
@@ -1146,9 +1153,9 @@ static bool CheckProxyBinding(const std::string& origin)
   }
   else if (saved)
     return true;
-  else if (!SaveStateFile(binding, origin))
+  else if (!SaveStateFile(binding, canonical))
     return false;
-  return ReadStateFile(path, owner) && owner == origin;
+  return matches(path);
 }
 
 void PVRDispatcharr::Initialise()
