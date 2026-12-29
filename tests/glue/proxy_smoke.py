@@ -86,6 +86,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         action, params = request["action"], request["params"]
         channel = params["channel_uuid"]
         result = {"status": "ok"}
+        if action == "stop_buffer" and channel == "escaped-stop":
+            return self.reply(200, plugin_payload(success=True, result={"status": "error", "message": SECRET}))
         if action == "start_buffer" and channel in ("escaped-error", "escaped-message"):
             # Both the old 200 envelope and Dispatcharr 0.34's 500 can carry decoded errors.
             outer = channel == "escaped-error"
@@ -105,7 +107,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             if action == "get_live_manifest":
                 if channel == "gone":
                     self.check(buffer_lost.is_set(), "premature buffer loss")
-                    result = {"status": "error", "fatal": True, "message": "buffer replaced"}
+                    result = {"status": "error", "fatal": True, "message": f"buffer replaced {SECRET}"}
                 else:
                     self.check(channel in ("fallback", "redirect", "denied"), "unexpected action fallback")
                     result = self.manifest(channel)
@@ -132,6 +134,10 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         redirect = f"https://127.0.0.1:{https_trap.server_port}/blocked"
         if path == "/api/plugins/plugins/timeshift_buffer/run/":
             return self.plugin(body)
+        if path == "/api/plugins/plugins/recording_edl/run/":
+            self.check(self.command == "POST" and self.headers.get("Authorization") == "Bearer jwt", "EDL login")
+            self.check(json.loads(body) == {"action": "get_edl", "params": {"recording_id": 1}}, "EDL request")
+            return self.reply(200, plugin_payload(success=True, result={"status": "error", "message": SECRET}))
         if path.startswith("/timeshift/"):
             _, _, channel, name = path.split("/")
             self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "buffer API auth")
