@@ -130,6 +130,12 @@ int main(int argc, char** argv)
       assert(!client.StartTimeshiftBuffer(channel, error, &retryable));
       assert(retryable && !error.empty() && error.find(config.proxy.value) == std::string::npos);
     }
+    // Require the fallback diagnostics, so an unrelated transport failure cannot pass these checks.
+    assert(!client.StopTimeshiftBuffer("escaped-stop", "", "", error));
+    assert(error == "timeshift_buffer plugin returned an error");
+    std::vector<RecordingEdlEntry> edl;
+    assert(!client.GetRecordingEdl(1, edl, error));
+    assert(error == "recording_edl plugin returned an error" && edl.empty());
     uint8_t liveBytes[4]{};
     for (const auto* channel : {"test", "fallback"})
     {
