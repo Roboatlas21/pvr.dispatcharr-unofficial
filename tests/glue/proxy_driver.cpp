@@ -67,6 +67,33 @@ static std::chrono::steady_clock::time_point RouteTime()
   return std::chrono::steady_clock::now() + std::chrono::minutes(pausedMinutes.load());
 }
 
+static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& proxy, const std::string& playback)
+{
+  PlaybackRelay relay(base, proxy, 5, {}, RouteTime);
+  const auto url = base + "/proxy/ts/stream/one?output_format=mpegts";
+  const auto first = relay.Register(url);
+  assert(!first.empty());
+  for (int i = 0; i < 300; ++i)
+    assert(relay.Register(url) == first);
+  assert(!relay.Register(playback).empty());
+  pausedMinutes += 4;
+  assert(relay.Register(url) == first);
+  pausedMinutes += 2;
+  // The repeated lookup refreshed the live route and released the old catch-up route.
+  assert(relay.Register(url) == first);
+  for (int i = 1; i < 256; ++i)
+  {
+    const auto other = relay.Register(url + "&variant=" + std::to_string(i));
+    assert(!other.empty() && other != first);
+  }
+  assert(relay.Register(url + "&variant=256").empty());
+  assert(relay.Register(url) == first);
+  pausedMinutes += 6;
+  const auto replacement = relay.Register(url);
+  assert(!replacement.empty() && replacement != first);
+  assert(!relay.Register(playback).empty());
+}
+
 int main(int argc, char** argv)
 {
   assert(argc == 2);
@@ -154,8 +181,9 @@ int main(int argc, char** argv)
     nextWaitError = EINTR;
     PlaybackRelay relay(client.ProxyOrigin(), config.proxy, 5, [&] { ++refused; }, RouteTime);
     const std::string base = client.ProxyOrigin();
-    for (const auto& url : {base + "/proxy/ts/stream/test?output_format=mpegts", base + "/proxy/ts/stream/redirect",
-                            base + "/proxy/ts/stream/hop", playback, client.GetChannelLogoUrl(7)})
+    for (const auto& url :
+         {base + "/proxy/ts/stream/test?output_format=mpegts", base + "/proxy/ts/stream/redirect",
+          base + "/proxy/ts/stream/hop", base + "/proxy/ts/stream/recover", playback, client.GetChannelLogoUrl(7)})
     {
       auto local = relay.Register(url);
       assert(local.find("http://127.0.0.1:") == 0 && local.find(config.proxy.value) == std::string::npos);
@@ -181,6 +209,7 @@ int main(int argc, char** argv)
     assert(acceptAttempts >= 3);
     assert(refused == 1);
 
+    CheckLiveRegistrations(base, config.proxy, playback);
     nextWaitError = EIO;
     PlaybackRelay failed(base, config.proxy, 5, {});
     for (int i = 0; i < 200 && nextWaitError != 0; ++i)
