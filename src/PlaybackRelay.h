@@ -23,6 +23,8 @@ public:
   PlaybackRelay& operator=(const PlaybackRelay&) = delete;
 
   std::string Register(const std::string& url);
+  // Only the configured server's logo cache gets an authenticated artwork route.
+  std::string ArtworkForKodi(const std::string& url);
   void Stop();
 
 private:
