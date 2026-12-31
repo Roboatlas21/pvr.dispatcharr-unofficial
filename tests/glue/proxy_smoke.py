@@ -316,12 +316,50 @@ def check_traps():
     assert not redirect_https.is_set(), "client followed a redirect to another HTTPS origin"
 
 
+def check_restored_artwork(env, cache, logo, unseen, live, archive):
+    # The original client exited. Kodi has only these URLs, and the old programme has left the feed.
+    saved = cache.read_text()
+    for private in (
+        SECRET,
+        TOKEN,
+        "logo-query-canary",
+        "session_id",
+        urlsplit(live).path[1:],
+        urlsplit(archive).path[1:],
+    ):
+        assert private not in saved
+    assert "/api/channels/logos/8/cache/" not in hits
+    with subprocess.Popen(
+        [sys.argv[1], str(origin.server_port), str(cache), "restore"],
+        env=env,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            assert proc.stdout.readline().strip() == "restored"
+            assert request(unseen)[:2] == (200, b"image")
+            assert hits[-1] == "/api/channels/logos/8/cache/"
+            assert request(logo)[:2] == (200, b"image")
+            assert request(live)[0] == 404 and request(archive)[0] == 404
+            output, log = proc.communicate("refresh\n", timeout=10)
+            assert SECRET not in log and TOKEN not in log and "runtime error:" not in log
+            assert proc.returncode == 0 and output.strip() == unseen
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    print("Verified first image fetch after process restart, stable logo URLs and expired playback links.")
+
+
 def run():
     env = dict(os.environ, PROXY_TEST_CERT=str(cert), GLUE_LOG="1")
+    cache = Path(tmp) / "artwork.txt"
     with (
         tempfile.TemporaryFile(mode="w+") as captured,
         subprocess.Popen(
-            [sys.argv[1], str(origin.server_port)],
+            [sys.argv[1], str(origin.server_port), str(cache)],
             env=env,
             text=True,
             stdin=subprocess.PIPE,
@@ -330,9 +368,9 @@ def run():
         ) as proc,
     ):
         try:
-            urls = [proc.stdout.readline().strip() for _ in range(6)]
+            urls = [proc.stdout.readline().strip() for _ in range(7)]
             assert all(urls), "helper exited before registration"
-            live, redirect, hop, recover, archive, logo = urls
+            live, redirect, hop, recover, archive, logo, unseen = urls
             check_interrupted_stream(recover)
             assert "archive" not in archive
             assert request(live, Authorization="unused")[:2] == (200, DATA)
@@ -385,6 +423,7 @@ def run():
             print(log)
             assert "runtime error:" not in log, "UBSan reported undefined behavior in the proxy harness"
         assert proc.returncode == 0
+    check_restored_artwork(env, cache, logo, unseen, live, archive)
     check_traps()
     assert not errors, errors
     assert stopped == ["test", "fallback", "gone", "redirect", "denied", "escape", "unsafe"]

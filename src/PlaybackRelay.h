@@ -14,10 +14,17 @@ namespace dispatcharr
 class PlaybackRelay
 {
 public:
+  // Only artwork is restorable. The caller supplies profile storage, never a playback URL or credentials.
+  struct ArtworkStore
+  {
+    std::string previous;
+    std::function<bool(const std::string&)> save;
+  };
+
   // A separate clock for route retention allows a pause to be simulated without changing I/O deadlines.
   using RouteClock = std::chrono::steady_clock::time_point (*)();
   PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
-                RouteClock routeClock = std::chrono::steady_clock::now);
+                RouteClock routeClock = std::chrono::steady_clock::now, ArtworkStore artwork = {});
   ~PlaybackRelay();
   PlaybackRelay(const PlaybackRelay&) = delete;
   PlaybackRelay& operator=(const PlaybackRelay&) = delete;

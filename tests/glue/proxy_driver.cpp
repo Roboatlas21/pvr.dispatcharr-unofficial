@@ -13,7 +13,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -69,7 +71,14 @@ static std::chrono::steady_clock::time_point RouteTime()
 
 static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& proxy, const std::string& playback)
 {
-  PlaybackRelay relay(base, proxy, 5, {}, RouteTime);
+  std::string saved;
+  PlaybackRelay relay(base, proxy, 5, {}, RouteTime,
+                      {{},
+                       [&](const std::string& data)
+                       {
+                         saved = data;
+                         return true;
+                       }});
   const auto url = base + "/proxy/ts/stream/one?output_format=mpegts";
   const auto first = relay.Register(url);
   assert(!first.empty());
@@ -105,15 +114,35 @@ static void CheckLiveRegistrations(const std::string& base, const ProxyAuth& pro
   assert(!relay.Register(playback).empty());
   relay.Stop();
   assert(relay.ArtworkForKodi(artwork).empty());
-  PlaybackRelay restarted(base, proxy, 5, {}, RouteTime);
-  const auto refreshed = restarted.ArtworkForKodi(artwork);
-  assert(!refreshed.empty() && refreshed != artwork && refreshed != logo);
+  assert(!saved.empty() && saved.find(proxy.value) == std::string::npos &&
+         saved.find("session_id") == std::string::npos);
+  PlaybackRelay restarted(base, proxy, 5, {}, RouteTime, {saved, {}});
+  assert(restarted.ArtworkForKodi(artwork) == logo);
   assert(restarted.ArtworkForKodi(external) == external);
+  // If the previous port is in use, a second instance still has its own working relay.
+  PlaybackRelay busy(base, proxy, 5, {}, RouteTime, {saved, {}});
+  const auto alternate = busy.ArtworkForKodi(artwork);
+  assert(!alternate.empty() && alternate != logo && !busy.Register(url).empty());
+  restarted.Stop();
+  const auto checkRejected = [&](std::string data)
+  {
+    PlaybackRelay fresh(base, proxy, 5, {}, RouteTime, {std::move(data), {}});
+    const auto path = fresh.ArtworkForKodi(artwork);
+    assert(!path.empty() && path.substr(path.rfind('/')) != logo.substr(logo.rfind('/')));
+  };
+  checkRejected(saved.substr(0, saved.size() - 4)); // missing end marker
+  checkRejected(saved + "extra\n");
+  auto wrongOrigin = saved;
+  wrongOrigin.replace(wrongOrigin.find(base), base.size(), "https://other.invalid:443");
+  checkRejected(wrongOrigin);
+  auto injected = saved;
+  injected.replace(injected.find(" 7\n"), 3, " ../api/\n");
+  checkRejected(injected);
 }
 
 int main(int argc, char** argv)
 {
-  assert(argc == 2);
+  assert(argc == 3 || argc == 4);
   curl_global_init(CURL_GLOBAL_DEFAULT);
   InitKodiStub();
   Config config;
@@ -126,6 +155,24 @@ int main(int argc, char** argv)
   config.apiKey = "test-dvr";
   config.proxy = {"X-Dispatcharr-Proxy", "proxy-test-canary"};
   g_logWatch = config.proxy.value;
+  if (argc == 4)
+  {
+    // A second process, before Kodi requests any updated listings. No registration of the old EPG tag.
+    std::ifstream file(argv[2], std::ios::binary);
+    std::string saved{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    assert(!saved.empty());
+    const auto base = "https://127.0.0.1:" + std::to_string(config.port);
+    {
+      PlaybackRelay restored(base, config.proxy, 5, {}, RouteTime, {saved, {}});
+      std::cout << "restored" << std::endl;
+      std::string command;
+      std::getline(std::cin, command);
+      assert(command == "refresh");
+      std::cout << restored.ArtworkForKodi(base + "/api/channels/logos/8/cache/") << std::endl;
+    }
+    curl_global_cleanup();
+    return 0;
+  }
   std::string error, guide, version;
   std::atomic<int> refused{0};
   {
@@ -203,7 +250,15 @@ int main(int argc, char** argv)
     client.CloseRecordedStream(id);
     assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
     nextWaitError = EINTR;
-    PlaybackRelay relay(client.ProxyOrigin(), config.proxy, 5, [&] { ++refused; }, RouteTime);
+    PlaybackRelay::ArtworkStore store;
+    store.save = [&](const std::string& data)
+    {
+      std::ofstream out(argv[2], std::ios::binary);
+      out << data;
+      out.close();
+      return out.good();
+    };
+    PlaybackRelay relay(client.ProxyOrigin(), config.proxy, 5, [&] { ++refused; }, RouteTime, std::move(store));
     const std::string base = client.ProxyOrigin();
     for (const auto& url :
          {base + "/proxy/ts/stream/test?output_format=mpegts", base + "/proxy/ts/stream/redirect",
@@ -217,6 +272,7 @@ int main(int argc, char** argv)
         assert(relay.ArtworkForKodi(base + "/api/channels/logos/7/cache/") == local);
       std::cout << local << std::endl;
     }
+    std::cout << relay.ArtworkForKodi(base + "/api/channels/logos/8/cache/?v=logo-query-canary") << std::endl;
     std::string done;
     std::getline(std::cin, done);
     assert(done == "pause" && nextWaitError == 0);

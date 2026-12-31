@@ -37,13 +37,19 @@ until the relay registers another programme or live stream, or the addon stops. 
 catch-up connection can also stay open while the player stops reading. Dispatcharr still
 controls the upstream session lifetime. Keep debug logs private.
 
-**Artwork after a restart.** The relay reuses local URLs for protected channel logos, recording
-posters and guide images during one addon session. Restarting invalidates those URLs. Kodi gets
-fresh URLs when it refreshes the listings. [Kodi 21 stores the guide image URL](https://github.com/xbmc/xbmc/blob/21.3-Omega/xbmc/pvr/epg/EpgDatabase.cpp#L1146-L1166),
-so an old programme that has left the XMLTV feed can lose its image if Kodi never cached it.
-The addon does not keep a second copy of protected images on disk. For artwork that needs to
-outlive the listing, use stable, independently accessible image URLs in the XMLTV feed. Keep the
-proxy secret out of those URLs.
+**Artwork after a restart.** [Kodi saves the guide image URL](https://github.com/xbmc/xbmc/blob/21.3-Omega/xbmc/pvr/epg/EpgDatabase.cpp#L1146-L1166).
+The relay restores local links to Dispatcharr's protected logo cache for guide images, recording
+posters and channel logos. Kodi can request an image for the first time after a restart, even
+when the programme has left the feed, as long as the server still has that logo. External image
+URLs are unchanged. Old links issued before this update need a listings refresh.
+
+Protect the addon profile and debug logs. Anyone on the device with a local artwork link can read
+that image while the relay runs. Clearing both proxy fields and restarting revokes the saved links.
+The profile file `proxy_artwork.txt` stores the server address, loopback port, random link IDs and
+numeric logo IDs. It excludes query strings, credentials and playback routes. The relay saves changes
+every 30 seconds and at clean shutdown. At 20,000 entries, new images can replace unreferenced
+links from earlier sessions. If the saved port is busy or the file is damaged, the addon uses a
+fresh local address and Kodi needs refreshed listings for those images.
 
 **This is an unofficial, community-maintained addon.** It is not
 affiliated with, endorsed by, or supported by the
