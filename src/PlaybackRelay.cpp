@@ -489,7 +489,8 @@ struct PlaybackRelay::Server
     return true;
   }
 
-  bool RestoreArtwork(const std::string& saved)
+  static bool ParseArtwork(const std::string& origin, const std::string& saved, unsigned short& savedPort,
+                           std::map<std::string, std::string>& entries)
   {
     // The origin is a comparison only. Rebuild every upstream URL from the configured server
     // and a numeric ID. No URL, query string, header, stream or catch-up session is replayed.
@@ -503,24 +504,35 @@ struct PlaybackRelay::Server
     const auto previousPort = std::stoi(line);
     if (previousPort < 1024 || previousPort > 65535)
       return false;
-    port = static_cast<unsigned short>(previousPort);
+    savedPort = static_cast<unsigned short>(previousPort);
+    std::set<std::string> ids;
     while (std::getline(input, line))
     {
       if (line == "end")
-        return !logos.empty() && input.peek() == std::char_traits<char>::eof();
-      if (logos.size() >= kMaxLogos || line.size() < 34 || line.size() > 53 || line[32] != ' ')
+        return !entries.empty() && input.peek() == std::char_traits<char>::eof();
+      if (entries.size() >= kMaxLogos || line.size() < 34 || line.size() > 53 || line[32] != ' ')
         return false;
       const auto id = line.substr(0, 32);
       const auto number = line.substr(33);
       if (id.find_first_not_of("0123456789abcdef") != std::string::npos ||
           number.find_first_not_of("0123456789") != std::string::npos)
         return false;
-      const auto url = origin + kLogos + number + "/cache/";
-      if (!logos.emplace(number, id).second || !routes.emplace(id, Route{url, routeNow(), true}).second)
+      if (!entries.emplace(number, id).second || !ids.insert(id).second)
         return false;
-      unclaimed.insert(number);
     }
     return false;
+  }
+
+  bool RestoreArtwork(const std::string& saved)
+  {
+    if (!ParseArtwork(origin, saved, port, logos))
+      return false;
+    for (const auto& [number, id] : logos)
+    {
+      routes.emplace(id, Route{origin + kLogos + number + "/cache/", routeNow(), true});
+      unclaimed.insert(number);
+    }
+    return true;
   }
 
   // Batch writes on the worker and flush on a normal shutdown. No disk access in Kodi's EPG callbacks.
@@ -856,6 +868,13 @@ struct PlaybackRelay::Server
     transfer.Reply(502);
   }
 };
+
+bool PlaybackRelay::ValidArtworkSnapshot(const std::string& origin, const std::string& saved)
+{
+  unsigned short port = 0;
+  std::map<std::string, std::string> entries;
+  return Server::ParseArtwork(origin, saved, port, entries);
+}
 
 PlaybackRelay::PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
                              RouteClock routeClock, ArtworkStore artwork)

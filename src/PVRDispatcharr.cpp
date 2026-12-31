@@ -1026,8 +1026,22 @@ static bool CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkS
 
   // At most 20,000 fixed-size route IDs and their numeric logo IDs. Never use this file to choose a server.
   constexpr std::size_t maxCacheBytes = 1100000;
-  if (!ReadStateFile(cache, artwork.previous, maxCacheBytes))
-    ReadStateFile(cache + ".tmp", artwork.previous, maxCacheBytes);
+  // An interrupted direct write can leave a readable but truncated primary beside a complete, newer snapshot.
+  const auto pendingCache = cache + ".tmp";
+  if (ReadStateFile(pendingCache, artwork.previous, maxCacheBytes) &&
+      PlaybackRelay::ValidArtworkSnapshot(origin, artwork.previous))
+  {
+    // Keep using the recovered data even if the profile cannot currently be written. Protect the
+    // sole complete copy from truncation by a later save if we cannot replace the primary.
+    if (!kodi::vfs::RenameFile(pendingCache, cache) && kodi::vfs::FileExists(cache, false))
+    {
+      if (!kodi::vfs::DeleteFile(cache))
+        return true;
+      kodi::vfs::RenameFile(pendingCache, cache);
+    }
+  }
+  else
+    ReadStateFile(cache, artwork.previous, maxCacheBytes);
   artwork.save = [cache, owner = generation](const std::string& data)
   {
     std::lock_guard<std::mutex> saveLock(bindingMutex);
