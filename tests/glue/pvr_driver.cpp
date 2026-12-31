@@ -666,6 +666,32 @@ int main(int argc, char** argv)
     if (!accepted())
       FAIL("failed to reload a fresh binding");
 
+    const auto pendingArtwork = artwork + ".tmp";
+    const auto header = "artwork-v1 " + record + std::to_string(g_port) + '\n';
+    const auto row = std::string(32, 'a') + " 7\n";
+    const auto complete = header + row + "end\n";
+    const auto partial = header + row;
+    std::ofstream(artwork, std::ios::binary) << partial;
+    std::ofstream(pendingArtwork, std::ios::binary) << complete;
+    g_refuseRename = 2;
+    if (!accepted() || !containsExactly(pendingArtwork, complete))
+      FAIL("failed artwork promotion lost the complete pending snapshot");
+    g_refuseRename = 0;
+    std::ofstream(artwork, std::ios::binary) << partial;
+    if (!accepted() || !containsExactly(artwork, complete) || std::filesystem::exists(pendingArtwork))
+      FAIL("a truncated primary hid a complete pending artwork snapshot");
+    const auto newer = header + std::string(32, 'b') + " 8\nend\n";
+    std::ofstream(pendingArtwork, std::ios::binary) << newer;
+    if (!accepted() || !containsExactly(artwork, newer) || std::filesystem::exists(pendingArtwork))
+      FAIL("a complete pending artwork snapshot did not supersede an older primary");
+    for (const auto& invalid :
+         {partial, partial + row + "end\n", "artwork-v1 https://other.invalid:443\n1234\n" + row + "end\n"})
+    {
+      std::ofstream(pendingArtwork, std::ios::binary) << invalid;
+      if (!accepted() || !containsExactly(artwork, newer))
+        FAIL("an invalid pending artwork snapshot replaced a complete primary");
+    }
+
     set("host", "media.example");
     set("port", "443");
     if (accepted() || !containsExactly(path, record) || std::filesystem::exists(pending))

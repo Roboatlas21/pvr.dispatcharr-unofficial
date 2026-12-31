@@ -21,6 +21,9 @@ public:
     std::function<bool(const std::string&)> save;
   };
 
+  // Check an interrupted cache write before replacing the last saved copy.
+  static bool ValidArtworkSnapshot(const std::string& origin, const std::string& saved);
+
   // A separate clock for route retention allows a pause to be simulated without changing I/O deadlines.
   using RouteClock = std::chrono::steady_clock::time_point (*)();
   PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
