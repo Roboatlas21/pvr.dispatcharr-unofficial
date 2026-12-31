@@ -653,6 +653,30 @@ int main(int argc, char** argv)
         FAIL("an invalid pending artwork snapshot replaced a complete primary");
     }
 
+    // An inaccessible file can be complete. Preserve it until a later start can inspect it.
+    dispatcharr::PlaybackRelay::ArtworkStore oldWriter, blocked, recovered;
+    if (!dispatcharr::CheckProxyBinding(origin, oldWriter) || !oldWriter.save || !oldWriter.save(complete))
+      FAIL("could not prepare the artwork read recovery test");
+    std::ofstream(pendingArtwork, std::ios::binary) << newer;
+    g_refuseOpenOf = "proxy_artwork.txt.tmp";
+    if (!dispatcharr::CheckProxyBinding(origin, blocked) || blocked.save || blocked.previous != complete)
+      FAIL("a locked pending file did not protect the cache while allowing primary recovery");
+    g_refuseOpenOf = nullptr;
+    if (!oldWriter.save || !oldWriter.save(complete) || !containsExactly(pendingArtwork, newer) ||
+        !dispatcharr::CheckProxyBinding(origin, recovered) || !recovered.save || recovered.previous != newer ||
+        !containsExactly(artwork, newer))
+      FAIL("a late save or restart lost the unread pending artwork snapshot");
+    g_failReadOf = "proxy_artwork.txt";
+    if (!dispatcharr::CheckProxyBinding(origin, blocked) || blocked.save || !blocked.previous.empty())
+      FAIL("a primary read error enabled writing over unread artwork");
+    g_failReadOf = nullptr;
+    if (!recovered.save || !recovered.save(complete) || !containsExactly(artwork, newer))
+      FAIL("a late writer changed an unread primary artwork snapshot");
+    std::ofstream(pendingArtwork, std::ios::binary) << std::string(1100001, 'x');
+    if (!dispatcharr::CheckProxyBinding(origin, recovered) || !recovered.save || recovered.previous != newer ||
+        !recovered.save(newer) || std::filesystem::exists(pendingArtwork))
+      FAIL("an oversized pending file prevented recovery and subsequent saves");
+
     // Keep the old instance's shutdown callback alive across a failed start, a replacement and a reset.
     dispatcharr::PlaybackRelay::ArtworkStore first, second, reset;
     if (!dispatcharr::CheckProxyBinding(origin, first) || !first.save || first.previous != newer || !accepted() ||
