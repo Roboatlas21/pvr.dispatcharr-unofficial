@@ -1116,10 +1116,12 @@ PVRDispatcharr::PVRDispatcharr(const kodi::addon::IInstanceInfo& instance, bool 
 
 // Keep the check and first write together if Kodi constructs two instances concurrently.
 // A partial or conflicting save must never authorize a change of destination.
-static bool CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkStore& artwork)
+bool dispatcharr::CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkStore& artwork)
 {
+  artwork = {};
   static std::mutex bindingMutex;
   static uint64_t generation = 0;
+  static uint64_t latestWriter = 0;
   std::lock_guard<std::mutex> lock(bindingMutex);
   constexpr const char* binding = "proxy_origin.txt";
   const auto path = kodi::addon::GetUserPath(binding);
@@ -1131,7 +1133,7 @@ static bool CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkS
   if (origin.empty() || (!saved && !interrupted))
   {
     // A reset revokes old artwork links, including a pending write or a late save from the old instance.
-    ++generation;
+    latestWriter = ++generation;
     const auto remove = [](const std::string& file)
     { return !kodi::vfs::FileExists(file, false) || kodi::vfs::DeleteFile(file); };
     const bool clearedPending = remove(cache + ".tmp");
@@ -1186,10 +1188,15 @@ static bool CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkS
   }
   else
     ReadStateFile(cache, artwork.previous, maxCacheBytes);
-  artwork.save = [cache, owner = generation](const std::string& data)
+  // Give overlapping instances distinct generations. Take ownership on the first save so a
+  // replacement that fails to start leaves the running instance able to persist its routes.
+  artwork.save = [cache, owner = ++generation](const std::string& data)
   {
     std::lock_guard<std::mutex> saveLock(bindingMutex);
-    return owner == generation && WriteStateFileAtomically(cache, data);
+    if (owner < latestWriter)
+      return true; // A reset or newer writer superseded this snapshot. Retrying cannot help.
+    latestWriter = owner;
+    return WriteStateFileAtomically(cache, data);
   };
   return true;
 }

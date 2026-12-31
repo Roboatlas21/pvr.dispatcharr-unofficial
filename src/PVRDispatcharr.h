@@ -33,6 +33,12 @@
 #include "GuideLoad.h"
 #include "XmlTvParser.h"
 
+namespace dispatcharr
+{
+// Bind profile storage to the validated proxy origin. An empty origin revokes the binding and saved artwork.
+bool CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkStore& artwork);
+} // namespace dispatcharr
+
 class PVRDispatcharr : public kodi::addon::CInstancePVRClient
 {
 public:
