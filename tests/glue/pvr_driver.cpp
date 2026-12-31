@@ -653,6 +653,18 @@ int main(int argc, char** argv)
         FAIL("an invalid pending artwork snapshot replaced a complete primary");
     }
 
+    // Keep the old instance's shutdown callback alive across a failed start, a replacement and a reset.
+    dispatcharr::PlaybackRelay::ArtworkStore first, second, reset;
+    if (!dispatcharr::CheckProxyBinding(origin, first) || !first.save || first.previous != newer || !accepted() ||
+        !first.save(complete) || !containsExactly(artwork, complete))
+      FAIL("a failed replacement prevented the original instance from saving artwork");
+    else if (!dispatcharr::CheckProxyBinding(origin, second) || !second.save || second.previous != complete ||
+             !second.save(newer) || !first.save(complete) || !containsExactly(artwork, newer))
+      FAIL("a late shutdown overwrote the replacement instance's artwork");
+    else if (!dispatcharr::CheckProxyBinding({}, reset) || !second.save(newer) || !first.save(complete) ||
+             std::filesystem::exists(artwork) || std::filesystem::exists(pendingArtwork) || !accepted())
+      FAIL("a late save restored revoked artwork or prevented a fresh binding");
+
     set("host", "media.example");
     set("port", "443");
     if (accepted() || !containsExactly(path, record) || std::filesystem::exists(pending))
