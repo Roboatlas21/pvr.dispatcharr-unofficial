@@ -403,7 +403,7 @@ void PVRDispatcharr::WarnIfRecurringRuleOffsetUnset()
 
 // Defined with the other state files below.
 static bool WriteStateFileAtomically(const std::string& path, const std::string& text);
-static bool ReadStateFile(const std::string& path, std::string& text);
+static bool ReadStateFile(const std::string& path, std::string& text, std::size_t limit = 0);
 static bool SaveStateFile(const char* name, const std::string& text);
 
 bool PVRDispatcharr::SyncDvrPaddingFromDispatcharr(ConstructionPadding* construction)
@@ -972,21 +972,35 @@ PVRDispatcharr::PVRDispatcharr(const kodi::addon::IInstanceInfo& instance)
 
 // Keep the check and first write together if Kodi constructs two instances concurrently.
 // A partial or conflicting save must never authorize a change of destination.
-static bool CheckProxyBinding(const std::string& origin)
+static bool CheckProxyBinding(const std::string& origin, PlaybackRelay::ArtworkStore& artwork)
 {
   static std::mutex bindingMutex;
+  static uint64_t generation = 0;
   std::lock_guard<std::mutex> lock(bindingMutex);
   constexpr const char* binding = "proxy_origin.txt";
   const auto path = kodi::addon::GetUserPath(binding);
   const auto pending = path + ".tmp";
   const bool saved = kodi::vfs::FileExists(path, false);
   const bool interrupted = kodi::vfs::FileExists(pending, false);
+  const auto cache = kodi::addon::GetUserPath("proxy_artwork.txt");
+  bool clearedArtwork = true;
+  if (origin.empty() || (!saved && !interrupted))
+  {
+    // A reset revokes old artwork links, including a pending write or a late save from the old instance.
+    ++generation;
+    const auto remove = [](const std::string& file)
+    { return !kodi::vfs::FileExists(file, false) || kodi::vfs::DeleteFile(file); };
+    const bool clearedPending = remove(cache + ".tmp");
+    clearedArtwork = remove(cache) && clearedPending;
+  }
   if (origin.empty())
   {
     const bool removedPending = !interrupted || kodi::vfs::DeleteFile(pending);
     const bool removedSaved = !saved || kodi::vfs::DeleteFile(path);
-    return removedPending && removedSaved;
+    return removedPending && removedSaved && clearedArtwork;
   }
+  if (!clearedArtwork)
+    return false;
 
   // The validated HTTPS origin cannot contain a newline. Require the terminator even for old files:
   // a write interrupted after ":443" could have been saving ":44300". Never infer the missing bytes.
@@ -1002,23 +1016,32 @@ static bool CheckProxyBinding(const std::string& origin)
   {
     if (!matches(pending))
       return false;
-    if (saved)
-      return kodi::vfs::DeleteFile(pending);
-    if (!kodi::vfs::RenameFile(pending, path))
+    if (saved ? !kodi::vfs::DeleteFile(pending) : !kodi::vfs::RenameFile(pending, path))
       return false;
   }
-  else if (saved)
-    return true;
-  else if (!SaveStateFile(binding, record))
+  else if (!saved && !SaveStateFile(binding, record))
     return false;
-  return matches(path);
+  if (!saved && !matches(path))
+    return false;
+
+  // At most 20,000 fixed-size route IDs and their numeric logo IDs. Never use this file to choose a server.
+  constexpr std::size_t maxCacheBytes = 1100000;
+  if (!ReadStateFile(cache, artwork.previous, maxCacheBytes))
+    ReadStateFile(cache + ".tmp", artwork.previous, maxCacheBytes);
+  artwork.save = [cache, owner = generation](const std::string& data)
+  {
+    std::lock_guard<std::mutex> saveLock(bindingMutex);
+    return owner == generation && WriteStateFileAtomically(cache, data);
+  };
+  return true;
 }
 
 void PVRDispatcharr::Initialise()
 {
   // Bind before the first network operation. A settings write here can deadlock Kodi 22.
   const auto& proxy = m_client.Proxy();
-  if (!CheckProxyBinding(proxy.Enabled() ? m_client.ProxyOrigin() : std::string{}))
+  PlaybackRelay::ArtworkStore artwork;
+  if (!CheckProxyBinding(proxy.Enabled() ? m_client.ProxyOrigin() : std::string{}, artwork))
   {
     if (proxy.Enabled())
     {
@@ -1039,7 +1062,8 @@ void PVRDispatcharr::Initialise()
           kodi::QueueNotification(
               QUEUE_ERROR, "",
               "Blocked a redirect outside the reverse proxy. Select the Proxy stream profile in Dispatcharr.");
-        });
+        },
+        nullptr, std::move(artwork));
 
   // Before the first request, so the startup login is observed too.
   m_client.SetConnectionObserver([this](dispatcharr::ConnectionReport report) { OnConnectionObserved(report); });
@@ -2175,7 +2199,7 @@ static bool WriteStateFileAtomically(const std::string& path, const std::string&
 
 // The whole of a state file into `text`; false, with `text` empty, when it is absent or cannot be opened or read. Part
 // of a file is never handed out: it would look like a damaged one.
-static bool ReadStateFile(const std::string& path, std::string& text)
+static bool ReadStateFile(const std::string& path, std::string& text, std::size_t limit)
 {
   text.clear();
   if (!kodi::vfs::FileExists(path, false))
@@ -2186,7 +2210,15 @@ static bool ReadStateFile(const std::string& path, std::string& text)
   char buffer[8192];
   ssize_t got;
   while ((got = file.Read(buffer, sizeof(buffer))) > 0)
+  {
+    if (limit && static_cast<std::size_t>(got) > limit - text.size())
+    {
+      text.clear();
+      file.Close();
+      return false;
+    }
     text.append(buffer, static_cast<std::size_t>(got));
+  }
   file.Close();
   if (got < 0)
     text.clear();

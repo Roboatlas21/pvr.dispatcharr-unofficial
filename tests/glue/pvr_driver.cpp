@@ -612,8 +612,12 @@ int main(int argc, char** argv)
       FAIL("conflicting proxy bindings were accepted or modified");
     set("proxy_header_name", "");
     set("proxy_header_value", "");
-    if (!accepted() || std::filesystem::exists(path) || std::filesystem::exists(pending))
-      FAIL("proxy reset left a binding");
+    const auto artwork = g_userPath + "/proxy_artwork.txt";
+    std::ofstream(artwork) << "old routes";
+    std::ofstream(artwork + ".tmp") << "partial routes";
+    if (!accepted() || std::filesystem::exists(path) || std::filesystem::exists(pending) ||
+        std::filesystem::exists(artwork) || std::filesystem::exists(artwork + ".tmp"))
+      FAIL("proxy reset left a binding or artwork routes");
     set("proxy_header_name", "X-Dispatcharr-Proxy");
     set("proxy_header_value", "proxy-test-canary");
     if (!accepted())

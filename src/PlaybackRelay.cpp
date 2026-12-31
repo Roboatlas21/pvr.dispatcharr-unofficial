@@ -20,6 +20,8 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -33,6 +35,7 @@ namespace
 using Clock = std::chrono::steady_clock;
 using Socket = curl_socket_t;
 constexpr auto kLogos = "/api/channels/logos/";
+constexpr size_t kMaxLogos = 20000;
 constexpr auto kCatchup = "/proxy/catchup/";
 
 std::string Trim(const std::string& text)
@@ -406,16 +409,23 @@ struct PlaybackRelay::Server
     unsigned active = 0;
   };
   std::map<std::string, Route> routes;
+  // Numeric Dispatcharr logo ID -> random local route ID. Restored entries the new guide no longer
+  // references may be reclaimed at capacity. Playback routes never enter this index.
   std::map<std::string, std::string> logos;
+  std::set<std::string> unclaimed;
+  std::function<bool(const std::string&)> saveArtwork;
+  std::atomic<bool> artworkDirty{false};
+  unsigned short port = 0;
   // Kodi can pause, drop the connection and later seek with the same URL. Keep at most
   // one catch-up URL past the idle cutoff. Every read still requires a valid server session.
   std::string currentCatchup;
   std::mutex pausedReader;
   const RouteClock routeNow;
 
-  Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice, RouteClock clock)
+  Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice, RouteClock clock,
+         ArtworkStore artwork)
       : origin(std::move(base)), proxy(std::move(auth)), timeout(seconds), onRedirect(std::move(notice)),
-        routeNow(clock ? clock : Clock::now)
+        saveArtwork(std::move(artwork.save)), routeNow(clock ? clock : Clock::now)
   {
     if (!proxy.Enabled() || !proxy.Valid() || !SafeProxyUrl(origin, origin))
       throw std::invalid_argument("Invalid relay settings");
@@ -423,22 +433,19 @@ struct PlaybackRelay::Server
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> init(curl_easy_init(), curl_easy_cleanup);
     if (!init)
       throw std::runtime_error("Unable to initialize the playback transport");
-    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-#ifdef _WIN32
-    int length = sizeof(address);
-#else
-    socklen_t length = sizeof(address);
-#endif
+    // Bind the previous loopback port before publishing any saved route. A busy port or invalid
+    // cache must not stop playback or expose a playback route from a prior instance.
+    if (!RestoreArtwork(artwork.previous) || !Listen(port))
+    {
+      logos.clear();
+      routes.clear();
+      unclaimed.clear();
+      if (!Listen(0))
+        throw std::runtime_error("Unable to bind the playback relay to loopback");
+    }
     try
     {
-      if (listener == CURL_SOCKET_BAD || !Nonblocking(listener) ||
-          bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-          getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) != 0 || listen(listener, 16) != 0)
-        throw std::runtime_error("Unable to bind the playback relay to loopback");
-      host = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+      host = "127.0.0.1:" + std::to_string(port);
       worker = std::thread([this] { Run(); });
     }
     catch (...)
@@ -448,16 +455,111 @@ struct PlaybackRelay::Server
     }
   }
 
+  bool Listen(unsigned short requested)
+  {
+    const auto fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == CURL_SOCKET_BAD)
+      return false;
+    // Permit an immediate restart after a completed GET leaves an accepted socket in TIME_WAIT.
+    // Windows SO_REUSEADDR would allow a second listener on the same address.
+    const int one = 1;
+#ifdef _WIN32
+    const int option = SO_EXCLUSIVEADDRUSE;
+#else
+    const int option = SO_REUSEADDR;
+#endif
+    sockaddr_in address{};
+    address.sin_port = htons(requested);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
+    int length = sizeof(address);
+#else
+    socklen_t length = sizeof(address);
+#endif
+    if (!Nonblocking(fd) || setsockopt(fd, SOL_SOCKET, option, reinterpret_cast<const char*>(&one), sizeof(one)) != 0 ||
+        bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+        getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0 || listen(fd, 16) != 0)
+    {
+      CloseSocket(fd);
+      return false;
+    }
+    listener = fd;
+    port = ntohs(address.sin_port);
+    return true;
+  }
+
+  bool RestoreArtwork(const std::string& saved)
+  {
+    // The origin is a comparison only. Rebuild every upstream URL from the configured server
+    // and a numeric ID. No URL, query string, header, stream or catch-up session is replayed.
+    if (saved.empty() || saved.back() != '\n')
+      return false;
+    std::istringstream input(saved);
+    std::string line;
+    if (!std::getline(input, line) || line != "artwork-v1 " + ToLower(origin) || !std::getline(input, line) ||
+        line.empty() || line.size() > 5 || line.find_first_not_of("0123456789") != std::string::npos)
+      return false;
+    const auto previousPort = std::stoi(line);
+    if (previousPort < 1024 || previousPort > 65535)
+      return false;
+    port = static_cast<unsigned short>(previousPort);
+    while (std::getline(input, line))
+    {
+      if (line == "end")
+        return !logos.empty() && input.peek() == std::char_traits<char>::eof();
+      if (logos.size() >= kMaxLogos || line.size() < 34 || line.size() > 53 || line[32] != ' ')
+        return false;
+      const auto id = line.substr(0, 32);
+      const auto number = line.substr(33);
+      if (id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+          number.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+      const auto url = origin + kLogos + number + "/cache/";
+      if (!logos.emplace(number, id).second || !routes.emplace(id, Route{url, routeNow(), true}).second)
+        return false;
+      unclaimed.insert(number);
+    }
+    return false;
+  }
+
+  // Batch writes on the worker and flush on a normal shutdown. No disk access in Kodi's EPG callbacks.
+  void SaveArtwork() noexcept
+  try
+  {
+    if (!saveArtwork || !artworkDirty.exchange(false))
+      return;
+    std::string data;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      data = "artwork-v1 " + ToLower(origin) + '\n' + std::to_string(port) + '\n';
+      for (const auto& [number, id] : logos)
+        data += id + ' ' + number + '\n';
+      data += "end\n";
+    }
+    if (!saveArtwork(data))
+      artworkDirty = true;
+  }
+  catch (...)
+  {
+    // Persistence is optional. A failed write must not take down the listener or throw from Stop.
+    artworkDirty = true;
+  }
+
   void Stop()
   {
     stop = true;
     if (worker.joinable())
+    {
       worker.join();
+      CloseSocket(listener);
+      listener = CURL_SOCKET_BAD;
+      SaveArtwork();
+    }
   }
   ~Server()
   {
     Stop();
-    CloseSocket(listener);
   }
 
   bool Expired(const std::string& id, const Route& route, Clock::time_point now) const
@@ -488,13 +590,31 @@ struct PlaybackRelay::Server
     const auto path = url.find('/', 8);
     const bool logo = url.find(kLogos, 8) == path;
     const bool catchup = url.find(kCatchup, 8) == path;
+    std::string number;
     if (logo)
     {
-      const auto it = logos.find(url);
-      if (it != logos.end())
-        return prefix + it->second;
-      if (logos.size() >= 20000)
+      const auto start = path + std::char_traits<char>::length(kLogos);
+      number = url.substr(start, url.find('/', start) - start);
+      if (number.size() > 20)
         return {};
+      const auto it = logos.find(number);
+      if (it != logos.end())
+      {
+        unclaimed.erase(number);
+        // Use the current feed's URL, including any fresh cache query, only while this instance lives.
+        routes.at(it->second).url = url;
+        return prefix + it->second;
+      }
+      if (logos.size() >= kMaxLogos)
+      {
+        auto unused = std::find_if(unclaimed.begin(), unclaimed.end(),
+                                   [&](const auto& key) { return !routes.at(logos.at(key)).active; });
+        if (unused == unclaimed.end())
+          return {};
+        routes.erase(logos.at(*unused));
+        logos.erase(*unused);
+        unclaimed.erase(unused);
+      }
     }
     else
     {
@@ -524,7 +644,10 @@ struct PlaybackRelay::Server
     if (!routes.emplace(id, Route{url, routeNow(), logo}).second)
       return {};
     if (logo)
-      logos.emplace(url, id);
+    {
+      logos.emplace(number, id);
+      artworkDirty = true;
+    }
     else
       currentCatchup = catchup ? id : std::string{};
     return prefix + id;
@@ -540,6 +663,7 @@ struct PlaybackRelay::Server
     {
       if (Clock::now() >= nextExpiry)
       {
+        SaveArtwork();
         std::lock_guard<std::mutex> lock(mutex);
         Expire();
         nextExpiry = Clock::now() + 30s;
@@ -734,9 +858,9 @@ struct PlaybackRelay::Server
 };
 
 PlaybackRelay::PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
-                             RouteClock routeClock)
+                             RouteClock routeClock, ArtworkStore artwork)
     : m_server(std::make_unique<Server>(std::move(origin), std::move(proxy), timeoutSeconds, std::move(onRedirect),
-                                        routeClock))
+                                        routeClock, std::move(artwork)))
 {
 }
 PlaybackRelay::~PlaybackRelay() = default;
