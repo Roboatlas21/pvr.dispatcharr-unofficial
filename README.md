@@ -49,7 +49,9 @@ The profile file `proxy_artwork.txt` stores the server address, loopback port, r
 numeric logo IDs. It excludes query strings, credentials and playback routes. The relay saves changes
 every 30 seconds and at clean shutdown. At 20,000 entries, new images can replace unreferenced
 links from earlier sessions. If the saved port is busy or the file is damaged, the addon uses a
-fresh local address and Kodi needs refreshed listings for those images.
+fresh local address and Kodi needs refreshed listings for those images. After an interrupted save,
+a complete pending file for the same server takes priority. If an existing file cannot be opened or
+read, the relay keeps working but pauses artwork saves until it can check the file at the next start.
 
 **This is an unofficial, community-maintained addon.** It is not
 affiliated with, endorsed by, or supported by the

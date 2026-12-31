@@ -403,7 +403,18 @@ void PVRDispatcharr::WarnIfRecurringRuleOffsetUnset()
 
 // Defined with the other state files below.
 static bool WriteStateFileAtomically(const std::string& path, const std::string& text);
-static bool ReadStateFile(const std::string& path, std::string& text, std::size_t limit = 0);
+enum class StateRead
+{
+  Missing,
+  Complete,
+  TooLarge,
+  Failed
+};
+static StateRead ReadStateFile(const std::string& path, std::string& text, std::size_t limit);
+static bool ReadStateFile(const std::string& path, std::string& text)
+{
+  return ReadStateFile(path, text, 0) == StateRead::Complete;
+}
 static bool SaveStateFile(const char* name, const std::string& text);
 
 bool PVRDispatcharr::SyncDvrPaddingFromDispatcharr(ConstructionPadding* construction)
@@ -1174,20 +1185,32 @@ bool dispatcharr::CheckProxyBinding(const std::string& origin, PlaybackRelay::Ar
   constexpr std::size_t maxCacheBytes = 1100000;
   // An interrupted direct write can leave a readable but truncated primary beside a complete, newer snapshot.
   const auto pendingCache = cache + ".tmp";
-  if (ReadStateFile(pendingCache, artwork.previous, maxCacheBytes) &&
-      PlaybackRelay::ValidArtworkSnapshot(origin, artwork.previous))
+  const auto deferWrites = []()
+  {
+    // A running listener cannot switch to a recovered port. Retry recovery at the next start.
+    // Freeze older callbacks too, since they would truncate the same pending file.
+    latestWriter = ++generation;
+    kodi::Log(ADDON_LOG_WARNING, "pvr.dispatcharr-unofficial: preserving inaccessible artwork state until restart");
+    return true;
+  };
+  const auto pendingRead = ReadStateFile(pendingCache, artwork.previous, maxCacheBytes);
+  if (pendingRead == StateRead::Complete && PlaybackRelay::ValidArtworkSnapshot(origin, artwork.previous))
   {
     // Keep using the recovered data even if the profile cannot currently be written. Protect the
     // sole complete copy from truncation by a later save if we cannot replace the primary.
     if (!kodi::vfs::RenameFile(pendingCache, cache) && kodi::vfs::FileExists(cache, false))
     {
       if (!kodi::vfs::DeleteFile(cache))
-        return true;
+        return deferWrites();
       kodi::vfs::RenameFile(pendingCache, cache);
     }
   }
   else
-    ReadStateFile(cache, artwork.previous, maxCacheBytes);
+  {
+    const auto primaryRead = ReadStateFile(cache, artwork.previous, maxCacheBytes);
+    if (pendingRead == StateRead::Failed || primaryRead == StateRead::Failed)
+      return deferWrites();
+  }
   // Give overlapping instances distinct generations. Take ownership on the first save so a
   // replacement that fails to start leaves the running instance able to persist its routes.
   artwork.save = [cache, owner = ++generation](const std::string& data)
@@ -2386,16 +2409,15 @@ static bool WriteStateFileAtomically(const std::string& path, const std::string&
   return direct;
 }
 
-// The whole of a state file into `text`; false, with `text` empty, when it is absent or cannot be opened or read. Part
-// of a file is never handed out: it would look like a damaged one.
-static bool ReadStateFile(const std::string& path, std::string& text, std::size_t limit)
+// Only return complete files. An I/O failure can hide a valid snapshot, unlike a missing or oversized file.
+static StateRead ReadStateFile(const std::string& path, std::string& text, std::size_t limit)
 {
   text.clear();
   if (!kodi::vfs::FileExists(path, false))
-    return false;
+    return StateRead::Missing;
   kodi::vfs::CFile file;
   if (!file.OpenFile(path, 0))
-    return false;
+    return StateRead::Failed;
   char buffer[8192];
   ssize_t got;
   while ((got = file.Read(buffer, sizeof(buffer))) > 0)
@@ -2404,14 +2426,14 @@ static bool ReadStateFile(const std::string& path, std::string& text, std::size_
     {
       text.clear();
       file.Close();
-      return false;
+      return StateRead::TooLarge;
     }
     text.append(buffer, static_cast<std::size_t>(got));
   }
   file.Close();
   if (got < 0)
     text.clear();
-  return got >= 0;
+  return got < 0 ? StateRead::Failed : StateRead::Complete;
 }
 
 // `name` in the addon's user directory (created first if it does not exist yet), through WriteStateFileAtomically().
