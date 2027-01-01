@@ -153,6 +153,84 @@ int main(int argc, char** argv)
   config.username = "test";
   config.password = "test";
   config.apiKey = "test-dvr";
+  if (argc == 4 && std::string(argv[3]) == "standard")
+  {
+    config.proxy.standardLogin = true;
+    for (int fault : {0, 1, 2})
+    {
+      auto bad = config;
+      if (fault == 0)
+        bad.verifySsl = false;
+      if (fault == 1)
+        bad.useHttps = false;
+      if (fault == 2)
+        bad.proxy = {"X-Old", "stale", true};
+      try
+      {
+        DispatcharrClient rejected(bad);
+        assert(false);
+      }
+      catch (const std::invalid_argument&)
+      {
+      }
+    }
+    {
+      std::string error, guide, version;
+      auto missing = config;
+      missing.username = "no-xc";
+      DispatcharrClient noXc(missing);
+      assert(!noXc.GetXmlTvGuide(guide, error) && error.find("Xtream password") != std::string::npos);
+      assert(noXc.XtreamLiveUrl(10).empty());
+      DispatcharrClient client(config);
+      assert(client.GetServerVersion(version, error) && version == "test");
+      assert(client.EnsureAuthenticated(error));
+      std::vector<Channel> channels;
+      assert(client.GetChannels(channels, error) && channels.size() == 1);
+      assert(client.GetXmlTvGuide(guide, error) && guide == "<tv/>");
+      const auto base = client.ProxyOrigin();
+      std::string saved;
+      PlaybackRelay relay(base, config.proxy, 5, {}, RouteTime,
+                          {{},
+                           [&](const std::string& data)
+                           {
+                             saved = data;
+                             return true;
+                           }},
+                          [&](int id) { return client.XtreamLiveUrl(id); });
+      assert(relay.Register(base + "/proxy/ts/stream/test").empty());
+      assert(relay.RegisterXtream(0).empty());
+      const auto live = relay.RegisterXtream(10);
+      assert(!live.empty() && live == relay.RegisterXtream(10) && live != relay.RegisterXtream(11));
+      assert(live.find("xc-secret") == std::string::npos);
+      std::string playback;
+      assert(client.CreateCatchupSession("face", 1700000000, 60, playback, error));
+      WebSocketClient ws;
+      assert(ws.Connect(config.host, config.port, true, "/ws/?token=jwt", true, 5, error, config.proxy));
+      ws.Close();
+      uint8_t bytes[4]{};
+      assert(client.OpenRecordingStream(1, error));
+      assert(client.SeekRecordingStream(2, SEEK_SET) == 2);
+      assert(client.ReadRecordingStream(bytes, 4) == 4);
+      client.CloseRecordingStream();
+      assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
+      assert(client.OpenLiveTimeshiftStream("abcd", error));
+      assert(client.SeekLiveTimeshiftStream(22, SEEK_SET) == 22);
+      assert(client.ReadLiveTimeshiftStream(bytes, 4) == 4);
+      assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
+      client.CloseLiveTimeshiftStream();
+      std::cout << live << std::endl
+                << relay.RegisterXtream(11) << std::endl
+                << relay.Register(playback) << std::endl
+                << relay.ArtworkForKodi(client.GetChannelLogoUrl(7)) << std::endl;
+      std::string done;
+      std::getline(std::cin, done);
+      assert(done == "stop");
+      relay.Stop();
+      assert(!saved.empty() && saved.find("xc-secret") == std::string::npos);
+    }
+    curl_global_cleanup();
+    return 0;
+  }
   config.proxy = {"X-Dispatcharr-Proxy", "proxy-test-canary"};
   g_logWatch = config.proxy.value;
   if (argc == 4)

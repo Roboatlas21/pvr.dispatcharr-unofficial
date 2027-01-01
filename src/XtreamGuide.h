@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -16,9 +17,10 @@ namespace dispatcharr
 {
 // Only the signed-in user's XC password may appear in an Xtream URL. A failed or
 // malformed profile is different from an account without an XC password.
-inline bool XtreamGuideQuery(const nlohmann::json& profile, std::string& query)
+inline bool XtreamCredentials(const nlohmann::json& profile, std::string& name, std::string& secret)
 {
-  query.clear();
+  name.clear();
+  secret.clear();
   const auto& user = FieldRefOrNull(profile, "username");
   const auto& properties = FieldRefOrNull(profile, "custom_properties");
   if (!user.is_string() || user.get_ref<const std::string&>().empty() ||
@@ -29,9 +31,33 @@ inline bool XtreamGuideQuery(const nlohmann::json& profile, std::string& query)
     return true;
   if (!password.is_string())
     return false;
-  const auto& name = user.get_ref<const std::string&>();
-  const auto& secret = password.get_ref<const std::string&>();
-  if (name.size() > 1024 || secret.size() > 1024)
+  if (user.get_ref<const std::string&>().size() > 1024 || password.get_ref<const std::string&>().size() > 1024)
+    return false;
+  name = user.get_ref<const std::string&>();
+  secret = password.get_ref<const std::string&>();
+  return true;
+}
+
+inline std::string XtreamLivePath(const nlohmann::json& profile, int channelId)
+{
+  // Each credential must survive nginx and Django decoding as a single path component.
+  const auto safe = [](const std::string& field)
+  {
+    return !field.empty() && field != "." && field != ".." &&
+           std::none_of(field.begin(), field.end(),
+                        [](unsigned char c) { return c == '/' || c == '\\' || c < 32 || c == 127; });
+  };
+  std::string name, secret;
+  if (channelId <= 0 || !XtreamCredentials(profile, name, secret) || !safe(name) || !safe(secret))
+    return {};
+  return "/live/" + UrlEncode(name) + "/" + UrlEncode(secret) + "/" + std::to_string(channelId) + ".ts";
+}
+
+inline bool XtreamGuideQuery(const nlohmann::json& profile, std::string& query)
+{
+  query.clear();
+  std::string name, secret;
+  if (!XtreamCredentials(profile, name, secret))
     return false;
   if (!secret.empty())
     query = "username=" + UrlEncode(name) + "&password=" + UrlEncode(secret);

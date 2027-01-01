@@ -15,15 +15,23 @@ struct ProxyAuth
   std::string name;
   std::string value;
 
+  // Remote transport protections are independent of legacy header injection.
+  bool standardLogin = false;
+
+  bool UsesHeader() const
+  {
+    return !standardLogin && (!name.empty() || !value.empty());
+  }
+
   bool Enabled() const
   {
-    return !name.empty() || !value.empty();
+    return standardLogin || UsesHeader();
   }
 
   bool Valid() const
   {
-    if (!Enabled())
-      return true;
+    if (!UsesHeader())
+      return name.empty() && value.empty();
     // Restrict custom names to extension headers. Do not let the credential
     // override routing information, protocol negotiation or API credentials.
     const std::string lower = ToLower(name);
@@ -39,7 +47,7 @@ struct ProxyAuth
 
   std::string Header() const
   {
-    return Enabled() ? name + ": " + value : std::string();
+    return UsesHeader() && Valid() ? name + ": " + value : std::string();
   }
 };
 

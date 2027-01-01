@@ -141,6 +141,8 @@ public:
   // Plain live-stream URL passthrough for live_timeshift_mode's "Off"
   // setting -- no server-side buffering, no admin-account requirement.
   std::string GetLiveStreamUrl(const Channel& channel) const;
+  // For internal HTTPS transfers only. Never hand this URL to the player.
+  std::string XtreamLiveUrl(int channelId);
   // logoId is a Logo object's own id (Channel::logoId), not the channel's id.
   std::string GetChannelLogoUrl(int logoId) const;
   // `url` as Kodi should be given it when Kodi fetches it itself: see dispatcharr::WithCertificateOption()

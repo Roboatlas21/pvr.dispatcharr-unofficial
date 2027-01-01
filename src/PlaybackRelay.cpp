@@ -396,6 +396,7 @@ struct PlaybackRelay::Server
   const ProxyAuth proxy;
   int timeout;
   std::function<void()> onRedirect;
+  const LiveResolver resolveLive;
   std::string host;
   Socket listener = CURL_SOCKET_BAD;
   std::atomic<bool> stop{false};
@@ -406,6 +407,7 @@ struct PlaybackRelay::Server
     std::string url;
     Clock::time_point lastUsed;
     bool logo;
+    int channelId = 0;
     unsigned active = 0;
   };
   std::map<std::string, Route> routes;
@@ -423,9 +425,9 @@ struct PlaybackRelay::Server
   const RouteClock routeNow;
 
   Server(std::string base, ProxyAuth auth, int seconds, std::function<void()> notice, RouteClock clock,
-         ArtworkStore artwork)
+         ArtworkStore artwork, LiveResolver resolver)
       : origin(std::move(base)), proxy(std::move(auth)), timeout(seconds), onRedirect(std::move(notice)),
-        saveArtwork(std::move(artwork.save)), routeNow(clock ? clock : Clock::now)
+        resolveLive(std::move(resolver)), saveArtwork(std::move(artwork.save)), routeNow(clock ? clock : Clock::now)
   {
     if (!proxy.Enabled() || !proxy.Valid() || !SafeProxyUrl(origin, origin))
       throw std::invalid_argument("Invalid relay settings");
@@ -591,17 +593,26 @@ struct PlaybackRelay::Server
     }
   }
 
-  std::string Register(const std::string& url)
+  std::string Register(const std::string& url, int channelId = 0)
   {
-    if (stop || !relay::AllowedMedia(url, origin))
+    if (stop)
+      return {};
+    if (channelId)
+    {
+      if (!proxy.standardLogin || !resolveLive || channelId < 0 || !url.empty())
+        return {};
+    }
+    else if (!relay::AllowedMedia(url, origin))
       return {};
     std::lock_guard<std::mutex> lock(mutex);
     if (stop)
       return {};
     const auto prefix = "http://" + host + "/";
     const auto path = url.find('/', 8);
-    const bool logo = url.find(kLogos, 8) == path;
-    const bool catchup = url.find(kCatchup, 8) == path;
+    const bool logo = !channelId && url.find(kLogos, 8) == path;
+    const bool catchup = !channelId && url.find(kCatchup, 8) == path;
+    if (proxy.standardLogin && !channelId && !logo && !catchup)
+      return {}; // Never accept the native, network-only live URL in this mode.
     std::string number;
     if (logo)
     {
@@ -640,7 +651,7 @@ struct PlaybackRelay::Server
         const auto now = routeNow();
         for (auto& [id, route] : routes)
         {
-          if (!route.logo && route.url == url && !Expired(id, route, now))
+          if (!route.logo && route.channelId == channelId && route.url == url && !Expired(id, route, now))
           {
             route.lastUsed = now;
             currentCatchup.clear();
@@ -653,7 +664,7 @@ struct PlaybackRelay::Server
         return {};
     }
     const std::string id = NewId();
-    if (!routes.emplace(id, Route{url, routeNow(), logo}).second)
+    if (!routes.emplace(id, Route{url, routeNow(), logo, channelId}).second)
       return {};
     if (logo)
     {
@@ -760,6 +771,7 @@ struct PlaybackRelay::Server
     relay::Request request;
     std::string url;
     bool logo = false;
+    int channelId = 0;
     if (relay::ParseRequest(message, host, request))
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -771,11 +783,12 @@ struct PlaybackRelay::Server
         {
           url = route.url;
           logo = route.logo;
+          channelId = route.channelId;
           ++route.active;
         }
       }
     }
-    if (url.empty())
+    if (url.empty() && !channelId)
     {
       constexpr char missing[] = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
       Send(client, missing, sizeof(missing) - 1, stop);
@@ -783,7 +796,8 @@ struct PlaybackRelay::Server
     }
     try
     {
-      Stream(client, url, request, logo);
+      // Resolve outside the route lock. A profile refresh can block on network I/O.
+      Stream(client, channelId ? resolveLive(channelId) : url, request, logo, channelId != 0);
     }
     catch (...)
     {
@@ -795,13 +809,13 @@ struct PlaybackRelay::Server
     route.lastUsed = routeNow();
   }
 
-  void Stream(Socket client, std::string url, const relay::Request& request, bool logo)
+  void Stream(Socket client, std::string url, const relay::Request& request, bool logo, bool xtream)
   {
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
-        curl_slist_append(nullptr, proxy.Header().c_str()), curl_slist_free_all);
+        proxy.UsesHeader() ? curl_slist_append(nullptr, proxy.Header().c_str()) : nullptr, curl_slist_free_all);
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     auto* curl = handle.get();
-    if (!curl || !headers)
+    if (!curl || (proxy.UsesHeader() && !headers))
       return;
     const CatchupPause pause{pausedReader, [this, &request]
                              {
@@ -848,7 +862,7 @@ struct PlaybackRelay::Server
       {
         char* location = nullptr;
         curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location);
-        if (!location || !SafeProxyUrl(location, origin))
+        if (xtream || !location || !SafeProxyUrl(location, origin))
         {
           if (!logo && !request.head && onRedirect)
             onRedirect();
@@ -877,9 +891,9 @@ bool PlaybackRelay::ValidArtworkSnapshot(const std::string& origin, const std::s
 }
 
 PlaybackRelay::PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
-                             RouteClock routeClock, ArtworkStore artwork)
+                             RouteClock routeClock, ArtworkStore artwork, LiveResolver liveResolver)
     : m_server(std::make_unique<Server>(std::move(origin), std::move(proxy), timeoutSeconds, std::move(onRedirect),
-                                        routeClock, std::move(artwork)))
+                                        routeClock, std::move(artwork), std::move(liveResolver)))
 {
 }
 PlaybackRelay::~PlaybackRelay() = default;
@@ -894,6 +908,10 @@ std::string PlaybackRelay::ArtworkForKodi(const std::string& url)
   if (path == std::string::npos || url.find(kLogos, path) != path || !IsSameOrigin(url, m_server->origin))
     return url;
   return Register(url); // Also checks the numeric logo ID and exact cache path.
+}
+std::string PlaybackRelay::RegisterXtream(int channelId)
+{
+  return channelId > 0 ? m_server->Register({}, channelId) : std::string{};
 }
 std::string PlaybackRelay::Register(const std::string& url)
 {
