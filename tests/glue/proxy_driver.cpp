@@ -301,6 +301,26 @@ int main(int argc, char** argv)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     assert(failed.Register(playback).empty());
   }
+  {
+    auto xcConfig = config;
+    xcConfig.username = "xc";
+    DispatcharrClient xc(xcConfig);
+    long status = 0;
+    std::map<std::string, int> ids;
+    assert(xc.GetXmlTvGuide(guide, error, &status, 3, nullptr, &ids));
+    assert(status == 200 && guide == "<tv/>" && ids.at("6") == 10);
+    assert(xc.GetXmlTvGuide(guide, error, &status) && status == 200);
+    for (int days : {1, 2, 4, 5})
+    {
+      assert(!xc.GetXmlTvGuide(guide, error, &status, days));
+      assert(status == (days == 1 ? 401 : days == 2 ? 403 : 302));
+      assert(guide.empty() && error.find("xc-secret") == std::string::npos);
+    }
+    xcConfig.username = "broken";
+    DispatcharrClient broken(xcConfig);
+    assert(!broken.GetXmlTvGuide(guide, error));
+    assert(error.find("xc-secret") == std::string::npos);
+  }
   config.proxy.value = "rejected-test-value";
   {
     DispatcharrClient denied(config);

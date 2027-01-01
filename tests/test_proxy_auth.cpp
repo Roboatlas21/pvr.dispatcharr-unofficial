@@ -1,6 +1,7 @@
 #include "PlaybackRelay.h"
 #include "PluginUrlUtil.h"
 #include "WebSocketHandshake.h"
+#include "XtreamGuide.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -92,4 +93,54 @@ TEST_CASE("Loopback relay accepts only a registered id shape, exact Host and one
   for (auto line : {"Range: bytes=-", "Range: bytes=4-2,5-6", "Range: bytes=abcd", "Transfer-Encoding: chunked",
                     "Host: other.example", "Origin: https://other.example", "Range: bytes=0-\r\nRange: bytes=2-"})
     CHECK_FALSE(relay::ParseRequest("GET " + base + line + "\r\n\r\n", host, req));
+}
+
+TEST_CASE("Xtream guide takes the server account and a distinct encoded password", "[proxy][epg]")
+{
+  std::string query = "obsolete";
+  nlohmann::json user = {{"username", "a@b"}, {"password", "never"}, {"api_key", "private"}};
+  REQUIRE(XtreamGuideQuery(user, query));
+  CHECK(query.empty());
+  user["custom_properties"] = {{"xc_password", "p+w&/?"}};
+  REQUIRE(XtreamGuideQuery(user, query));
+  CHECK(query == "username=a%40b&password=p%2Bw%26%2F%3F");
+  user["custom_properties"]["xc_password"] = 42;
+  CHECK_FALSE(XtreamGuideQuery(user, query));
+  CHECK(query.empty());
+  user["custom_properties"]["xc_password"] = "";
+  CHECK(XtreamGuideQuery(user, query));
+  CHECK(query.empty());
+  user["username"] = "";
+  CHECK_FALSE(XtreamGuideQuery(user, query));
+  CHECK_FALSE(XtreamGuideQuery(nlohmann::json::object(), query));
+}
+
+TEST_CASE("Xtream guide remaps subchannels and unnumbered channels by stream ID", "[proxy][epg]")
+{
+  Channel ch;
+  ch.channelNumber = 5;
+  CHECK_FALSE(NeedsXtreamMapping(ch));
+  ch.channelNumber = 5.1;
+  CHECK(NeedsXtreamMapping(ch));
+  ch.hasChannelNumber = false;
+  CHECK(NeedsXtreamMapping(ch));
+  XtreamGuideIds ids;
+  const auto rows = nlohmann::json::parse(R"([{"stream_id":8,"epg_channel_id":"5"},
+    {"stream_id":10,"epg_channel_id":"6"},{"stream_id":46,"epg_channel_id":"1"}])");
+  REQUIRE(ParseXtreamGuideIds(rows, ids));
+  const std::map<int, std::string> keys{{8, "5"}, {10, "5.1"}, {46, "46"}};
+  std::map<std::string, std::string> guide{{"5", "main"}, {"6", "sub"}, {"1", "no number"}};
+  REQUIRE(RemapXtreamGuide(guide, ids, keys));
+  CHECK(guide.at("5") == "main");
+  CHECK(guide.at("5.1") == "sub");
+  CHECK(guide.at("46") == "no number");
+  CHECK(guide.count("6") == 0);
+  CHECK_FALSE(RemapXtreamGuide(guide, ids, keys));
+  auto bad = rows;
+  bad[1]["epg_channel_id"] = "5";
+  CHECK_FALSE(ParseXtreamGuideIds(bad, ids));
+  bad = rows;
+  bad[1]["stream_id"] = 8;
+  CHECK_FALSE(ParseXtreamGuideIds(bad, ids));
+  CHECK_FALSE(ParseXtreamGuideIds(nlohmann::json::array(), ids));
 }

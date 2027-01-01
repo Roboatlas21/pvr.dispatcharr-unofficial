@@ -2,6 +2,20 @@
 
 *(part of the pvr.dispatcharr-unofficial notes -- see [API_NOTES.md](API_NOTES.md) for the index)*
 
+## Authenticated XMLTV in proxy builds
+
+With a verified proxy connection, the addon reuses the current user's profile and reads
+`custom_properties.xc_password`. When set, the addon fetches `/xmltv.php` with the account's
+username and Xtream password, the usual channel number option and the same catch-up window.
+Only the configured proxy header goes with the query. Both Xtream endpoints refuse redirects.
+Errors retain the last guide and do not trigger an unauthenticated retry. A successful profile
+with no Xtream password and direct connections use the standard export described below.
+
+Whole-numbered lineups require just the XMLTV export. For fractional or missing numbers,
+Dispatcharr assigns new integer IDs for Xtream. A separate `get_live_streams` call maps
+`epg_channel_id` through `stream_id` to the native channel key before publishing the guide.
+An ambiguous mapping fails the refresh. Channel playback and DVR still use the native API.
+
 ## Confirmed channel JSON fields (`GET /api/channels/channels/`)
 
 The response is a **bare JSON array**, not paginated/wrapped in

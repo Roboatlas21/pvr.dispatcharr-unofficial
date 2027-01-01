@@ -1,8 +1,7 @@
 #pragma once
 
-// DispatcharrClient talks to a Dispatcharr server's native REST API
-// (NOT the Xtream Codes compatibility layer) so that DVR actions taken in
-// Kodi map directly onto Dispatcharr's own recording engine.
+// DispatcharrClient uses the native REST API for channels, playback control and DVR.
+// In verified proxy mode the signed-in account can also supply an Xtream XMLTV guide.
 //
 // The endpoints this client calls, with the response shapes and auth
 // requirements confirmed live or against Dispatcharr's source, are in
@@ -138,8 +137,9 @@ public:
   // (`?prev_days=N`), see dispatcharr::ComputeGuidePrevDays().
   // `responseUnusableOut` is set when the server answered but the body went past the size ceiling or
   // exhausted memory (no HTTP status is kept for those) -- see ShouldCountTowardEpgFailureBackoff().
+  // Pass xtreamIds only for lineups with fractional or missing numbers. It stays empty for native XMLTV.
   bool GetXmlTvGuide(std::string& xmlOut, std::string& error, long* httpStatusOut = nullptr, int prevDays = 0,
-                     bool* responseUnusableOut = nullptr);
+                     bool* responseUnusableOut = nullptr, std::map<std::string, int>* xtreamIds = nullptr);
 
   // Plain live-stream URL passthrough for live_timeshift_mode's "Off"
   // setting -- no server-side buffering, no admin-account requirement.
@@ -957,6 +957,9 @@ private:
   using ReusableJson = dispatcharr::ReusableAnswer<std::shared_ptr<const ReusedJsonAnswer>>;
   std::shared_ptr<const ReusedJsonAnswer> GetReusableAnswer(const char* path, ReusableJson& memo, std::string& error,
                                                             bool reuseRecentAnswer = true);
+  bool GetXtreamGuideQuery(std::string& query, std::string& error);
+  bool FetchXtream(const std::string& path, std::string& output, std::size_t limit,
+                    std::string& error, long* httpStatusOut, bool* responseUnusableOut);
   // Guards the two memos below, never held across a request.
   std::mutex m_reusableAnswersMutex;
   ReusableJson m_coreSettingsAnswer{dispatcharr::kReusableAnswerMaxAge};

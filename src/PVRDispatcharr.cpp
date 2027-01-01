@@ -12,6 +12,7 @@
 #include "EpgProgramMatch.h"
 #include "EdlDecision.h"
 #include "EpgTagUtil.h"
+#include "XtreamGuide.h"
 #include "ExceptionGuard.h"
 #include "GuideLoad.h"
 #include "HostSetting.h"
@@ -3672,6 +3673,7 @@ bool PVRDispatcharr::EnsureEpgLoaded(dispatcharr::GuideMap& heldBefore)
   long httpStatus = 0;
   // Already-aired programmes too, as far back as the longest catch-up window of any
   // channel that offers it -- see dispatcharr::ComputeGuidePrevDays().
+  bool needsXtreamMapping = false;
   int guidePrevDays = 0;
   {
     std::vector<int> offeredCatchupDays;
@@ -3682,9 +3684,13 @@ bool PVRDispatcharr::EnsureEpgLoaded(dispatcharr::GuideMap& heldBefore)
         offeredCatchupDays.push_back(ch.catchupDays);
     }
     guidePrevDays = dispatcharr::ComputeGuidePrevDays(offeredCatchupDays);
+    needsXtreamMapping = m_client.Proxy().Enabled() &&
+                          std::any_of(m_channels.begin(), m_channels.end(), dispatcharr::NeedsXtreamMapping);
   }
   bool guideUnusable = false;
-  if (!m_client.GetXmlTvGuide(xml, error, &httpStatus, guidePrevDays, &guideUnusable))
+  XtreamGuideIds xtreamIds;
+  if (!m_client.GetXmlTvGuide(xml, error, &httpStatus, guidePrevDays, &guideUnusable,
+                              needsXtreamMapping ? &xtreamIds : nullptr))
   {
     kodi::Log(ADDON_LOG_ERROR, "pvr.dispatcharr-unofficial: failed to fetch XMLTV guide: %s", error.c_str());
     // A fresh timestamp here, not the entry-time `now` above -- see
@@ -3726,6 +3732,18 @@ bool PVRDispatcharr::EnsureEpgLoaded(dispatcharr::GuideMap& heldBefore)
   try
   {
     parsedOk = XmlTvParser::Parse(std::move(xml), parsed, error);
+    if (parsedOk && !xtreamIds.empty())
+    {
+      std::map<int, std::string> nativeKeys;
+      {
+        std::lock_guard<std::mutex> lock(m_dataMutex);
+        for (const auto& ch : m_channels)
+          nativeKeys.emplace(ch.id, ChannelGuideKey(ch));
+      }
+      parsedOk = RemapXtreamGuide(parsed, xtreamIds, nativeKeys);
+      if (!parsedOk)
+        error = "Xtream guide and channel IDs do not agree";
+    }
   }
   catch (const std::bad_alloc&)
   {

@@ -169,7 +169,33 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if path == "/api/core/version/":
             return self.reply(200, b'{"version":"test"}')
         if path == "/api/accounts/token/":
-            return self.reply(200, b'{"access":"jwt","refresh":"refresh"}')
+            username = json.loads(body)["username"]
+            token = username if username in ("xc", "broken") else "jwt"
+            return self.reply(200, json.dumps({"access": token, "refresh": "refresh"}).encode())
+        if path == "/api/accounts/users/me/":
+            bearer = self.headers.get("Authorization")
+            if bearer == "Bearer broken":
+                return self.reply(503, b"xc-secret")
+            if bearer == "Bearer xc":
+                return self.reply(200, b'{"username":"xc@host","custom_properties":{"xc_password":"xc-secret@123"}}')
+            self.check(bearer == "Bearer jwt", "guide profile requires login")
+            return self.reply(200, b'{"username":"test","custom_properties":{}}')
+        if path in ("/xmltv.php", "/player_api.php"):
+            self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "unexpected XC headers")
+            query = parse_qs(urlsplit(self.path).query)
+            self.check(query.pop("username", None) == ["xc@host"], "wrong XC account")
+            self.check(query.pop("password", None) == ["xc-secret@123"], "wrong XC password")
+            if path == "/player_api.php":
+                self.check(query == {"action": ["get_live_streams"]}, "unexpected XC mapping query")
+                return self.reply(200, b'[{"stream_id":10,"epg_channel_id":"6"}]')
+            days = query.pop("prev_days", ["0"])[0]
+            self.check(query == {"tvg_id_source": ["channel_number"]}, "unexpected guide query")
+            if days in ("1", "2"):
+                return self.reply(401 if days == "1" else 403, self.path.encode())
+            if days in ("4", "5"):
+                return self.reply(302, Location=redirect if days == "4" else "/guide")
+            self.check(days in ("0", "3"), "catch-up window")
+            return self.reply(200, b"<tv/>")
         if path in ("/api/channels/channels/", "/api/catchup/sessions/"):
             self.check(self.headers.get("Authorization") == "Bearer jwt", "missing bearer")
             if path.endswith("sessions/"):
@@ -420,6 +446,7 @@ def run():
             captured.seek(0)
             log = captured.read()
             assert SECRET not in log and TOKEN not in log and "rejected-test-value" not in log
+            assert "xc-secret" not in log
             print(log)
             assert "runtime error:" not in log, "UBSan reported undefined behavior in the proxy harness"
         assert proc.returncode == 0
@@ -439,6 +466,9 @@ def run():
         for filename, header in (("seg_00002.ts", "bytes=2-5"), ("seg_00000.ts", "bytes=4-7"))
     ]
     assert hits.count("/output/epg") == 2
+    assert hits.count("/guide") == 1
+    assert hits.count("/xmltv.php") == 6 and hits.count("/player_api.php") == 1
+    print("Verified authenticated XMLTV, mapping, no redirects or fallback on denial, and native compatibility.")
     assert hits.count("/api/channels/recordings/1/file/") >= 2
     print(f"Verified {len(hits)} protected requests. No direct HTTP requests or cross-origin HTTPS redirects followed.")
 

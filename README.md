@@ -25,6 +25,19 @@ The upstream repository instructions below install the stock client and may repl
    DVR scheduling and seeking from outside the LAN. Dispatcharr's own network access checks
    still apply. Verify the address seen by the backend without opening it to the internet.
 
+**Guide over HTTPS.** Set a separate random Xtream Codes password for the Kodi account in Dispatcharr.
+In reverse proxy mode the addon reads it from the signed-in profile and automatically requests
+`/xmltv.php` on the same verified HTTPS host. Keep the usual Kodi login. Include `/player_api.php`
+for lineups with fractional or missing numbers so Kodi can match the Xtream IDs to native channels.
+Both requests include the configured proxy header. Existing Xtream clients can keep their own login
+on a shared host. Preserve Xtream authentication on these paths. The password travels in the query
+string, so omit request URLs and query strings from proxy and application logs. Use a separate
+password from the normal login. The addon does not save the Xtream password or pass it to the player.
+
+Direct connections and profiles without an Xtream password use the original `/output/epg` route.
+A rejected Xtream request never retries the anonymous route. Leave it blocked on public hosts
+where all proxy users have Xtream credentials. See [the guide notes](docs/EPG.md).
+
 **Upgrading from earlier proxy test builds** requires a one-time reset. Older builds saved the server
 address without an end marker, so the client cannot distinguish it from an interrupted write. Clear
 both proxy fields and restart the client. Confirm the HTTPS hostname and port, re-enter both proxy
