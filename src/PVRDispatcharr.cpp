@@ -191,6 +191,7 @@ dispatcharr::Config PVRDispatcharr::LoadConfigFromSettings() const
   config.password = kodi::addon::GetSettingString("password", "");
   config.verifySsl = kodi::addon::GetSettingBoolean("verify_ssl", true);
   config.timeoutSeconds = kodi::addon::GetSettingInt("timeout", 30);
+  config.proxy.standardLogin = kodi::addon::GetSettingBoolean("secure_remote_login", false);
   config.proxy.name = kodi::addon::GetSettingString("proxy_header_name", "");
   config.proxy.value = kodi::addon::GetSettingString("proxy_header_value", "");
   config.apiKey = kodi::addon::GetSettingString("api_key", "");
@@ -642,8 +643,9 @@ static bool RestartSettingsDiffer(const dispatcharr::Config& applied, const disp
 {
   return applied.host != now.host || applied.port != now.port || applied.useHttps != now.useHttps ||
          applied.username != now.username || applied.password != now.password || applied.verifySsl != now.verifySsl ||
-         applied.proxy.name != now.proxy.name || applied.proxy.value != now.proxy.value ||
-         applied.timeoutSeconds != now.timeoutSeconds || appliedRealtime != nowRealtime;
+         applied.proxy.standardLogin != now.proxy.standardLogin || applied.proxy.name != now.proxy.name ||
+         applied.proxy.value != now.proxy.value || applied.timeoutSeconds != now.timeoutSeconds ||
+         appliedRealtime != nowRealtime;
 }
 
 void PVRDispatcharr::OnRegistered(bool settingsSaveMissed)
@@ -1235,8 +1237,8 @@ void PVRDispatcharr::Initialise()
     if (proxy.Enabled())
     {
       kodi::QueueNotification(QUEUE_ERROR, "",
-                              "Check the proxy settings and verified HTTPS server. To reset an old or mismatched "
-                              "binding, clear both proxy fields and restart before entering them again.");
+                              "Check the saved HTTPS server. To reset the binding, disable secure remote login, "
+                              "clear both legacy proxy fields and restart before changing servers.");
       throw std::invalid_argument("Invalid or mismatched reverse proxy settings");
     }
     kodi::QueueNotification(QUEUE_WARNING, "",
@@ -1252,7 +1254,7 @@ void PVRDispatcharr::Initialise()
               QUEUE_ERROR, "",
               "Blocked a redirect outside the reverse proxy. Select the Proxy stream profile in Dispatcharr.");
         },
-        nullptr, std::move(artwork));
+        nullptr, std::move(artwork), [this](int id) { return m_client.XtreamLiveUrl(id); });
 
   // Before the first request, so the startup login is observed too.
   m_client.SetConnectionObserver([this](dispatcharr::ConnectionReport report) { OnConnectionObserved(report); });
@@ -2031,7 +2033,8 @@ ADDON_STATUS PVRDispatcharr::OnAddonSettingChanged(const std::string& settingNam
   }
   else if (settingName == "host" || settingName == "port" || settingName == "use_https" || settingName == "username" ||
            settingName == "password" || settingName == "verify_ssl" || settingName == "timeout" ||
-           settingName == "proxy_header_name" || settingName == "proxy_header_value" || settingName == "api_key")
+           settingName == "secure_remote_login" || settingName == "proxy_header_name" ||
+           settingName == "proxy_header_value" || settingName == "api_key")
   {
     // Baked into DispatcharrClient's Config at construction (see
     // LoadConfigFromSettings()) -- changing the connection this addon
@@ -2058,6 +2061,8 @@ ADDON_STATUS PVRDispatcharr::OnAddonSettingChanged(const std::string& settingNam
       changed = StoreIfChanged(m_lastAppliedConfig.verifySsl, settingValue.GetBoolean());
     else if (settingName == "timeout")
       changed = StoreIfChanged(m_lastAppliedConfig.timeoutSeconds, settingValue.GetInt());
+    else if (settingName == "secure_remote_login")
+      changed = StoreIfChanged(m_lastAppliedConfig.proxy.standardLogin, settingValue.GetBoolean());
     else if (settingName == "proxy_header_name")
       changed = StoreIfChanged(m_lastAppliedConfig.proxy.name, settingValue.GetString());
     else if (settingName == "proxy_header_value")
@@ -4434,12 +4439,14 @@ try
   // built for a non-Server mode that expects streamUrl populated,
   // failing that one channel-open attempt with an empty STREAMURL.
   int liveTimeshiftMode = m_liveTimeshiftMode;
+  int channelId = 0;
   std::string streamUrl;
   {
     std::lock_guard<std::mutex> lock(m_dataMutex);
     const Channel* ch = FindChannelByUid(static_cast<int>(channel.GetUniqueId()));
     if (!ch)
       return PVR_ERROR_INVALID_PARAMETERS;
+    channelId = ch->id;
     if (liveTimeshiftMode != kLiveTimeshiftServer)
       streamUrl = m_client.GetLiveStreamUrl(*ch);
   }
@@ -4451,14 +4458,14 @@ try
   // interface. A warm-up that fails is not an error; Kodi then makes its request unwarmed, as it did before this
   // existed.
   if (dispatcharr::ShouldWarmLiveStream(liveTimeshiftMode, streamUrl))
-    m_client.StartLiveStreamWarmUp(streamUrl);
+    m_client.StartLiveStreamWarmUp(streamUrl, channelId);
 
   // Server-side reads go through the addon's authenticated curl callbacks directly.
   if (m_relay && liveTimeshiftMode != kLiveTimeshiftServer)
   {
-    // Strip Kodi options on the upstream request. Keep Piers' own warm-up on
-    // the original HTTPS endpoint, before substituting the local URL.
-    streamUrl = m_relay->Register(streamUrl.substr(0, streamUrl.find('|')));
+    // Resolve the signed-in account on the worker, outside Kodi's UI thread and m_dataMutex.
+    streamUrl = m_client.Proxy().standardLogin ? m_relay->RegisterXtream(channelId)
+                                               : m_relay->Register(streamUrl.substr(0, streamUrl.find('|')));
     if (streamUrl.empty())
       return PVR_ERROR_FAILED;
   }

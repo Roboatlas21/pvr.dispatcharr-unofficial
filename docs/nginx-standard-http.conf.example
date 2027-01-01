@@ -1,0 +1,66 @@
+# Include once in http {}. Match methods and paths, never credentials in queries.
+# Dispatcharr must still validate every JWT, API key, Xtream login and session.
+map "$request_method:$uri" $pvr_route {
+    default denied;
+    ~^GET:/api/core/version/$ version;
+    ~^POST:/api/accounts/token/(refresh/)?$ login;
+    ~^GET:/api/accounts/(users/me|api-keys)/$ api;
+    ~^POST:/api/accounts/api-keys/generate/$ api;
+    ~^GET:/api/core/(settings|timezones)/$ api;
+    ~^PATCH:/api/core/settings/[0-9]+/$ api;
+    ~^GET:/api/channels/(channels|groups)/$ api;
+    ~^GET:/api/epg/(programs/search|epgdata/[0-9]+)/$ api;
+    ~^POST:/api/catchup/sessions/$ api;
+    ~^POST:/api/plugins/plugins/(timeshift_buffer|recording_edl)/run/$ api;
+    ~^(GET|POST):/api/channels/(recordings|recurring-rules|series-rules)/$ api;
+    ~^(GET|PATCH|DELETE):/api/channels/(recordings|recurring-rules)/[0-9]+/$ api;
+    ~^POST:/api/channels/recordings/[0-9]+/(stop|extend|update-metadata)/$ api;
+    ~^DELETE:/api/channels/series-rules/$ api;
+    ~^POST:/api/channels/series-rules/evaluate/$ api;
+    ~^(GET|HEAD):/api/channels/recordings/[0-9]+/(file/|hls/[a-zA-Z0-9_-]+\.(m3u8|ts))$ recording;
+    ~^GET:/ws/$ websocket;
+    ~^GET:/proxy/catchup/[a-fA-F0-9-]+$ catchup;
+    # Existing Xtream clients and cached artwork. Only session URLs under /proxy/hls/.
+    ~^(GET|HEAD):/(xmltv|player_api|get)\.php$ xc;
+    ~^(GET|HEAD):/live/[^/]+/[^/]+/[0-9]+(\.(ts|m3u8|mp4))?$ xc;
+    ~^(GET|HEAD):/proxy/hls/[a-zA-Z0-9_-]+/(index\.m3u8|[0-9]+\.ts)$ xc;
+    ~^(GET|HEAD):/api/channels/logos/[0-9]+/cache/$ artwork;
+    ~^(GET|HEAD):/timeshift/[^/]+/[^/]+/[^/]+/[^/]+/[^/]+$ xc;
+    ~^(GET|HEAD):/streaming/timeshift\.php$ xc;
+}
+
+map $pvr_route $pvr_login_key {
+    default "";
+    login $binary_remote_addr;
+}
+limit_req_zone $pvr_login_key zone=pvr_login:1m rate=6r/m;
+
+map $pvr_route $pvr_authorization {
+    default "";
+    api $http_authorization;
+}
+map $pvr_route $pvr_recording_key {
+    default "";
+    recording $http_x_api_key;
+}
+map $pvr_route $pvr_upgrade {
+    default "";
+    websocket websocket;
+}
+map $pvr_route $pvr_connection {
+    default close;
+    websocket upgrade;
+}
+
+# This gate rejects missing credentials. Dispatcharr verifies their validity.
+map $pvr_route $pvr_credential {
+    default "";
+    login public;
+    version public;
+    artwork public;
+    xc upstream;
+    api $pvr_authorization;
+    recording $pvr_recording_key;
+    websocket $arg_token;
+    catchup $arg_session_id;
+}

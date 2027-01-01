@@ -26,13 +26,17 @@ public:
 
   // A separate clock for route retention allows a pause to be simulated without changing I/O deadlines.
   using RouteClock = std::chrono::steady_clock::time_point (*)();
+  using LiveResolver = std::function<std::string(int)>;
   PlaybackRelay(std::string origin, ProxyAuth proxy, int timeoutSeconds, std::function<void()> onRedirect,
-                RouteClock routeClock = std::chrono::steady_clock::now, ArtworkStore artwork = {});
+                RouteClock routeClock = std::chrono::steady_clock::now, ArtworkStore artwork = {},
+                LiveResolver liveResolver = {});
   ~PlaybackRelay();
   PlaybackRelay(const PlaybackRelay&) = delete;
   PlaybackRelay& operator=(const PlaybackRelay&) = delete;
 
   std::string Register(const std::string& url);
+  // Store just the channel ID. Only the worker resolves it to an authenticated URL.
+  std::string RegisterXtream(int channelId);
   // Only the configured server's logo cache gets an authenticated artwork route.
   std::string ArtworkForKodi(const std::string& url);
   void Stop();

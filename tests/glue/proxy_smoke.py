@@ -23,7 +23,7 @@ PROGRAMME = bytes(range(251)) * 65536
 programme_sent = threading.Event()
 first_chunk_read = threading.Event()
 buffer_lost = threading.Event()
-TOKEN = "buffer_canary-12"
+TOKEN = "buffer_canary-12" * 2
 ETAG = '"revision-1"'
 GROWN_ETAG = '"revision-2"'
 manifests = {}
@@ -44,6 +44,8 @@ def plugin_payload(**fields):
 
 
 class Upstream(http.server.BaseHTTPRequestHandler):
+    standard = False
+
     def log_message(self, *args):
         pass
 
@@ -128,7 +130,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         secret = self.headers.get("X-Dispatcharr-Proxy")
         if secret == "rejected-test-value":
             return self.reply(403, secret.encode())
-        self.check(self.headers.get_all("X-Dispatcharr-Proxy") == [SECRET], "missing or duplicate proxy credential")
+        expected = None if self.standard else [SECRET]
+        self.check(self.headers.get_all("X-Dispatcharr-Proxy") == expected, "wrong or duplicate proxy credential")
         path = urlsplit(self.path).path
         hits.append(path)
         redirect = f"https://127.0.0.1:{https_trap.server_port}/blocked"
@@ -170,16 +173,25 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             return self.reply(200, b'{"version":"test"}')
         if path == "/api/accounts/token/":
             username = json.loads(body)["username"]
-            token = username if username in ("xc", "broken") else "jwt"
+            token = username if username in ("xc", "broken", "no-xc") else "jwt"
             return self.reply(200, json.dumps({"access": token, "refresh": "refresh"}).encode())
         if path == "/api/accounts/users/me/":
             bearer = self.headers.get("Authorization")
             if bearer == "Bearer broken":
                 return self.reply(503, b"xc-secret")
-            if bearer == "Bearer xc":
+            if bearer == "Bearer no-xc":
+                return self.reply(200, b'{"username":"none","custom_properties":{}}')
+            if bearer == "Bearer xc" or (self.standard and bearer == "Bearer jwt"):
                 return self.reply(200, b'{"username":"xc@host","custom_properties":{"xc_password":"xc-secret@123"}}')
             self.check(bearer == "Bearer jwt", "guide profile requires login")
             return self.reply(200, b'{"username":"test","custom_properties":{}}')
+        if path.startswith("/live/"):
+            self.check(self.standard and not urlsplit(self.path).query, "unexpected XC live query")
+            self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "XC live headers")
+            if path == "/live/xc%40host/xc-secret%40123/11.ts":
+                return self.reply(302, Location="/api/core/version/")
+            self.check(path == "/live/xc%40host/xc-secret%40123/10.ts", "wrong XC live path")
+            return self.reply(200, DATA, Content_Type="video/mp2t")
         if path in ("/xmltv.php", "/player_api.php"):
             self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "unexpected XC headers")
             query = parse_qs(urlsplit(self.path).query)
@@ -198,6 +210,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             return self.reply(200, b"<tv/>")
         if path in ("/api/channels/channels/", "/api/catchup/sessions/"):
             self.check(self.headers.get("Authorization") == "Bearer jwt", "missing bearer")
+            if path.endswith("sessions/") and self.standard:
+                return self.reply(200, b'{"playback_url":"/proxy/catchup/face?session_id=archive"}')
             if path.endswith("sessions/"):
                 return self.reply(200, b'{"playback_url":"/proxy/catchup/test?session_id=archive"}')
             return self.reply(200, b'[{"id":1,"name":"Test","uuid":"test"}]')
@@ -473,6 +487,123 @@ def run():
     print(f"Verified {len(hits)} protected requests. No direct HTTP requests or cross-origin HTTPS redirects followed.")
 
 
+def check_standard(binary):
+    # Drive the real addon through the two shipped nginx includes. Both upstreams
+    # exist only in this test, and the private buffer only accepts its own token.
+    class Api(Upstream):
+        standard = True
+
+    class Buffer(Api):
+        def do_GET(self):
+            if parse_qs(urlsplit(self.path).query).get("token") != [TOKEN]:
+                return self.reply(403)
+            self.path = "/timeshift" + self.path
+            return super().do_GET()
+
+        do_HEAD = do_GET
+
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    http_config = (docs / "nginx-standard-http.conf.example").read_text()
+    server_config = (docs / "nginx-standard-server.conf.example").read_text()
+    before = len(hits)
+    with ExitStack() as stack:
+        for cls, target in ((Api, "dispatcharr:9191"), (Buffer, "dispatcharr:9192")):
+            upstream = stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", 0), cls))
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            stack.callback(upstream.shutdown)
+            server_config = server_config.replace(target, f"127.0.0.1:{upstream.server_port}")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        config = Path(tmp) / "standard.conf"
+        config.write_text(f"""
+            daemon off;
+            master_process off;
+            pid {tmp}/standard.pid;
+            events {{}}
+            http {{
+              access_log {tmp}/standard.log;
+              client_body_temp_path {tmp}/body;
+              proxy_temp_path {tmp}/proxy;
+              fastcgi_temp_path {tmp}/fastcgi;
+              scgi_temp_path {tmp}/scgi;
+              uwsgi_temp_path {tmp}/uwsgi;
+              {http_config}
+              server {{
+                listen 127.0.0.1:{port} ssl;
+                ssl_certificate {cert};
+                ssl_certificate_key {key};
+                {server_config}
+              }}
+            }}
+        """)
+        server = stack.enter_context(subprocess.Popen([binary, "-e", "stderr", "-p", tmp, "-c", str(config)]))
+        stack.callback(server.terminate)
+        for _ in range(100):
+            assert server.poll() is None, "nginx failed to start"
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except ConnectionRefusedError:
+                time.sleep(0.03)
+        tls = ssl.create_default_context(cafile=str(cert))
+        for path in (
+            "/",
+            "/output/epg",
+            "/proxy/ts/stream/test",
+            "/proxy/stats/",
+            "/api/accounts/users/me/",
+            "/api/channels/recordings/1/file/",
+            "/ws/",
+            "/api/plugins/plugins/timeshift_buffer/run/",
+            "/proxy/catchup/face",
+            "/timeshift/abcd/manifest.json",
+            "/timeshift/abcd/other",
+            "/timeshift/abcd/manifest.json?token=" + "z" * 32,
+        ):
+            conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=4, context=tls)
+            try:
+                conn.request("GET", path)
+                res = conn.getresponse()
+                res.read()
+                assert res.status == 403, (path, res.status)
+            finally:
+                conn.close()
+        assert len(hits) == before
+        proc = stack.enter_context(
+            subprocess.Popen(
+                [sys.argv[1], str(port), "-", "standard"],
+                env=dict(os.environ, PROXY_TEST_CERT=str(cert), GLUE_LOG="1"),
+                text=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        )
+        try:
+            urls = [proc.stdout.readline().strip() for _ in range(4)]
+            assert all(u.startswith("http://127.0.0.1:") and "xc-secret" not in u for u in urls), "standard relay"
+            live, redirect, archive, logo = urls
+            assert request(live)[:2] == (200, DATA)
+            assert request(live, "HEAD")[0] == 200
+            assert request(redirect)[0] == 502
+            assert request(archive, Range="bytes=2-5")[:2] == (206, b"2345")
+            assert request(logo)[:2] == (200, b"image")
+        finally:
+            _, log = proc.communicate("stop\n" if proc.poll() is None else None, timeout=10)
+            assert "xc-secret" not in log and SECRET not in log and TOKEN not in log
+            print(log)
+            assert "runtime error:" not in log and proc.returncode == 0
+    assert stopped[-1] == "abcd"
+    assert "/timeshift/abcd/seg_00002.ts" in hits[before:]
+    assert "/xmltv.php" in hits[before:] and "/output/epg" not in hits[before:]
+    assert not any(path.startswith("/proxy/ts/") for path in hits[before:])
+    assert not (Path(tmp) / "standard.log").read_text()
+    assert not errors, errors
+    check_traps()
+    print("Verified remote login without a header through nginx, Xtream, DVR, catch-up, WSS and private timeshift.")
+
+
 def check_nginx(binary):
     # Exercise the shipped location with a real HTTPS listener and a private HTTP backend.
     seen = []
@@ -592,3 +723,5 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as servers:
     if len(sys.argv) > 2:
         check_nginx(sys.argv[2])
     run()
+    if len(sys.argv) > 2:
+        check_standard(sys.argv[2])

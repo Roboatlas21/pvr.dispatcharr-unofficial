@@ -273,10 +273,10 @@ public:
   // A failed append must not silently turn a protected request into a public one.
   bool Install(CURL* curl, const ProxyAuth& proxy, const std::string& url, const std::string& origin)
   {
-    if (proxy.Enabled())
+    if (proxy.Enabled() && (!SafeProxyUrl(url, origin) || !proxy.Valid()))
+      return false;
+    if (proxy.UsesHeader())
     {
-      if (!SafeProxyUrl(url, origin) || !proxy.Valid())
-        return false;
       auto* grown = curl_slist_append(m_list, proxy.Header().c_str());
       if (!grown)
         return false;
@@ -302,7 +302,9 @@ DispatcharrClient::DispatcharrClient(Config config) : m_config(std::move(config)
   {
     kodi::QueueNotification(
         QUEUE_ERROR, "",
-        "Reverse proxy authentication requires verified HTTPS, an X- header and a secret without spaces.");
+        Proxy().standardLogin
+            ? "Secure remote login requires verified HTTPS. Clear both legacy proxy fields."
+            : "Reverse proxy authentication requires verified HTTPS, an X- header and a secret without spaces.");
     throw std::invalid_argument("Invalid reverse proxy configuration");
   }
   // The connection cache is NOT shared (found by the thirteenth hardening sweep, 2026-10-05): sharing
@@ -1093,6 +1095,11 @@ bool DispatcharrClient::GetXmlTvGuide(std::string& xmlOut, std::string& error, l
     std::string query;
     if (!GetXtreamGuideQuery(query, error))
       return false;
+    if (query.empty() && Proxy().standardLogin)
+    {
+      error = "Set an Xtream password on this Dispatcharr account for secure remote login.";
+      return false;
+    }
     if (!query.empty())
     {
       if (xtreamIds)
@@ -1342,7 +1349,7 @@ void DispatcharrClient::RunWarmHold(WarmHold& hold, const std::string& url, long
   hold.finished = true;
 }
 
-bool DispatcharrClient::StartLiveStreamWarmUp(const std::string& streamUrl)
+bool DispatcharrClient::StartLiveStreamWarmUp(const std::string& streamUrl, int channelId)
 {
   const std::string url = StreamUrlWithoutKodiOptions(streamUrl);
   if (url.empty())
@@ -1354,7 +1361,15 @@ bool DispatcharrClient::StartLiveStreamWarmUp(const std::string& streamUrl)
 
   const long budgetMs = WarmStreamBudgetMs(m_config.timeoutSeconds);
   auto hold = std::make_shared<WarmHold>();
-  hold->worker = std::thread([this, hold, url, budgetMs] { RunWarmHold(*hold, url, budgetMs); });
+  hold->worker = std::thread(
+      [this, hold, url, budgetMs, channelId]
+      {
+        const auto target = Proxy().standardLogin ? XtreamLiveUrl(channelId) : url;
+        if (target.empty())
+          hold->finished = true;
+        else
+          RunWarmHold(*hold, target, budgetMs);
+      });
   std::lock_guard<std::mutex> lock(m_warmHoldMutex);
   // The previous channel is being left; its connection must not keep a provider slot while this one starts.
   RetireWarmHoldLocked(std::move(m_warmHold));
@@ -2544,6 +2559,20 @@ bool DispatcharrClient::GetXtreamGuideQuery(std::string& query, std::string& err
     return false;
   }
   return true;
+}
+
+// Called only on the relay or warm-up worker. Never put the credential-bearing
+// upstream URL in Kodi properties, saved routes or errors.
+std::string DispatcharrClient::XtreamLiveUrl(int channelId)
+{
+  std::string error;
+  if (!Proxy().standardLogin || channelId <= 0 || !EnsureAuthenticated(error))
+    return {};
+  const auto answer = GetReusableAnswer(kCurrentUserPath, m_currentUserAnswer, error);
+  if (!answer || answer->droppedTooDeep)
+    return {};
+  const auto path = XtreamLivePath(answer->value, channelId);
+  return path.empty() ? std::string{} : BaseUrl() + path;
 }
 
 bool DispatcharrClient::FetchXtream(const std::string& path, std::string& output, std::size_t limit,

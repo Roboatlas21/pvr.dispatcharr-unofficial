@@ -52,14 +52,19 @@
             <dependency type="enable" setting="use_https">true</dependency>
           </dependencies>
         </setting>
-        <setting id="proxy_header_name" type="string" label="30126" help="30127">
+        <setting id="secure_remote_login" type="boolean" label="30130" help="30131">
           <level>0</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="proxy_header_name" type="string" label="30126" help="30127">
+          <level>2</level>
           <default></default>
           <constraints><allowempty>true</allowempty></constraints>
           <control type="edit" format="string" />
         </setting>
         <setting id="proxy_header_value" type="string" label="30128" help="30129">
-          <level>0</level>
+          <level>2</level>
           <default></default>
           <constraints><allowempty>true</allowempty></constraints>
           <control type="edit" format="string"><hidden>true</hidden></control>

@@ -144,6 +144,8 @@ public:
   // Plain live-stream URL passthrough for live_timeshift_mode's "Off"
   // setting -- no server-side buffering, no admin-account requirement.
   std::string GetLiveStreamUrl(const Channel& channel) const;
+  // For internal HTTPS transfers only. Never hand this URL to the player.
+  std::string XtreamLiveUrl(int channelId);
   // Starts `streamUrl` (what GetLiveStreamUrl() returned) on Dispatcharr's proxy in the background and returns at once;
   // the connection stays attached, draining the stream, until dispatcharr::kWarmHoldMs after its first bytes. Kodi 22
   // probes the URL and then plays it, and Dispatcharr answers its real request with 503 while the channel is still
@@ -154,7 +156,7 @@ public:
   // while the proxy says the channel is not ready, and gives up on a final answer or when the budget is spent; failing
   // is harmless, Kodi then makes its request unwarmed as it did without this. One hold at a time: a new call stops the
   // previous channel's. Returns whether a warm-up was started.
-  bool StartLiveStreamWarmUp(const std::string& streamUrl);
+  bool StartLiveStreamWarmUp(const std::string& streamUrl, int channelId = 0);
   // logoId is a Logo object's own id (Channel::logoId), not the channel's id.
   std::string GetChannelLogoUrl(int logoId) const;
   // `url` as Kodi should be given it when Kodi fetches it itself: see dispatcharr::WithCertificateOption()

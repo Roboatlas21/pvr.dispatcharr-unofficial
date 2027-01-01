@@ -25,6 +25,39 @@ TEST_CASE("Proxy credentials are optional and cannot inject or replace authentic
     CHECK_FALSE((ProxyAuth{"X-Proxy", value}.Valid()));
 }
 
+TEST_CASE("Standard login enables verified remote transport with no extra header", "[proxy]")
+{
+  ProxyAuth remote;
+  remote.standardLogin = true;
+  REQUIRE(remote.Valid());
+  CHECK(remote.Enabled());
+  CHECK_FALSE(remote.UsesHeader());
+  CHECK(remote.Header().empty());
+  remote.name = "X-Old";
+  CHECK_FALSE(remote.Valid());
+  remote.value = "unused";
+  CHECK_FALSE(remote.Valid());
+  CHECK(remote.Header().empty());
+}
+
+TEST_CASE("Only safe account fields and a real channel ID can make an Xtream live path", "[proxy]")
+{
+  nlohmann::json user = {{"username", "k@box"}, {"password", "not-xc"}};
+  CHECK(XtreamLivePath(user, 71).empty());
+  user["custom_properties"] = {{"xc_password", "p+&?#"}};
+  CHECK(XtreamLivePath(user, 71) == "/live/k%40box/p%2B%26%3F%23/71.ts");
+  CHECK(XtreamLivePath(user, 0).empty());
+  CHECK(XtreamLivePath(user, -1).empty());
+  for (auto bad : {"", ".", "..", "a/b", "a\\b", "a\nb"})
+  {
+    user["custom_properties"]["xc_password"] = bad;
+    CHECK(XtreamLivePath(user, 71).empty());
+  }
+  user["custom_properties"]["xc_password"] = "valid";
+  user["username"] = "..";
+  CHECK(XtreamLivePath(user, 71).empty());
+}
+
 TEST_CASE("Media routes bind to a verified origin and known Dispatcharr paths", "[proxy]")
 {
   const std::string origin = "https://media.example:443";
