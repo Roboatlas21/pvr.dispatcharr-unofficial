@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 SECRET = "proxy-test-canary"
 DATA = b"0123456789"
@@ -185,12 +185,19 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, b'{"username":"xc@host","custom_properties":{"xc_password":"xc-secret@123"}}')
             self.check(bearer == "Bearer jwt", "guide profile requires login")
             return self.reply(200, b'{"username":"test","custom_properties":{}}')
+        if self.standard and path in ("/get.php", "/player_api.php", "/xmltv.php"):
+            query = parse_qs(urlsplit(self.path).query)
+            if query.get("username") == ["player"]:
+                self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "mixed accounts")
+                if query.get("password") != ["player-only"]:
+                    return self.reply(401)
+                return self.reply(200, b"player")
         if path.startswith("/live/"):
             self.check(self.standard and not urlsplit(self.path).query, "unexpected XC live query")
             self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "XC live headers")
-            if path == "/live/xc%40host/xc-secret%40123/11.ts":
+            if unquote(path) == "/live/xc@host/xc-secret@123/11.ts":
                 return self.reply(302, Location="/api/core/version/")
-            self.check(path == "/live/xc%40host/xc-secret%40123/10.ts", "wrong XC live path")
+            self.check(unquote(path) == "/live/xc@host/xc-secret@123/10.ts", "wrong XC live path")
             return self.reply(200, DATA, Content_Type="video/mp2t")
         if path in ("/xmltv.php", "/player_api.php"):
             self.check("Authorization" not in self.headers and "X-API-Key" not in self.headers, "unexpected XC headers")
@@ -216,6 +223,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, b'{"playback_url":"/proxy/catchup/test?session_id=archive"}')
             return self.reply(200, b'[{"id":1,"name":"Test","uuid":"test"}]')
         if path == "/ws/":
+            self.check(self.headers.get("Sec-WebSocket-Version") == "13", "missing WS version")
+            self.check(urlsplit(self.path).query == "token=jwt", "missing WS token")
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
             self.protocol_version = "HTTP/1.1"
@@ -570,6 +579,16 @@ def check_standard(binary):
             finally:
                 conn.close()
         assert len(hits) == before
+        # Simulate a separate Xtream player on the same host before the Kodi login.
+        for path in ("/get.php", "/player_api.php", "/xmltv.php"):
+            for password, status in (("wrong", 401), ("player-only", 200)):
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=4, context=tls)
+                try:
+                    conn.request("GET", f"{path}?username=player&password={password}")
+                    res = conn.getresponse()
+                    assert res.status == status and res.read() == (b"player" if status == 200 else b"")
+                finally:
+                    conn.close()
         proc = stack.enter_context(
             subprocess.Popen(
                 [sys.argv[1], str(port), "-", "standard"],
@@ -596,7 +615,7 @@ def check_standard(binary):
             assert "runtime error:" not in log and proc.returncode == 0
     assert stopped[-1] == "abcd"
     assert "/timeshift/abcd/seg_00002.ts" in hits[before:]
-    assert "/xmltv.php" in hits[before:] and "/output/epg" not in hits[before:]
+    assert hits[before:].count("/xmltv.php") == 3 and "/output/epg" not in hits[before:]
     assert not any(path.startswith("/proxy/ts/") for path in hits[before:])
     assert not (Path(tmp) / "standard.log").read_text()
     assert not errors, errors
