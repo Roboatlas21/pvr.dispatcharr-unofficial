@@ -214,6 +214,8 @@ int main(int argc, char** argv)
       client.CloseRecordingStream();
       assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
       assert(client.OpenLiveTimeshiftStream("abcd", error));
+      // Refresh the growing fixture past the three-segment read-ahead margin before seeking.
+      assert(client.SeekLiveTimeshiftStream(0, SEEK_END) == 30);
       assert(client.SeekLiveTimeshiftStream(22, SEEK_SET) == 22);
       assert(client.ReadLiveTimeshiftStream(bytes, 4) == 4);
       assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
