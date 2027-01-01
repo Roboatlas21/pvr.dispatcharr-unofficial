@@ -38,6 +38,7 @@
 #include "TimerRuleParser.h"
 #include "TimeZoneUtil.h"
 #include "TimeshiftFileServerKeepAlive.h"
+#include "XtreamGuide.h"
 
 #include <curl/curl.h>
 #include <kodi/General.h>
@@ -1071,32 +1072,46 @@ bool DispatcharrClient::GetChannelGroups(std::vector<ChannelGroup>& out, std::st
 }
 
 bool DispatcharrClient::GetXmlTvGuide(std::string& xmlOut, std::string& error, long* httpStatusOut, int prevDays,
-                                      bool* responseUnusableOut)
+                                      bool* responseUnusableOut, XtreamGuideIds* xtreamIds)
 {
   if (httpStatusOut)
     *httpStatusOut = 0;
   if (responseUnusableOut)
     *responseUnusableOut = false;
-  // Deliberately does NOT call EnsureAuthenticated() (removed 2026-09-27,
-  // a 48th-pass audit, fixing a real, confirmed bug found via a
-  // project-wide review, confirmed against Dispatcharr's own real
-  // current upstream source, not itself independently reproduced): this
-  // request never sends an Authorization header at all (see below), and
-  // confirmed against Dispatcharr's own real current upstream source
-  // that `/output/epg` (`apps/output/views.py`'s `epg_endpoint()`) is a
-  // plain Django view gated only by its own "M3U / EPG Endpoints"
-  // network-access policy, not a login requirement -- so login being
-  // currently backed off (up to 30 minutes for the credential backoff,
-  // or the shorter transient cooldowns) used to needlessly block a guide
-  // refresh this call has no actual auth dependency on at all, and each
-  // blocked attempt itself stamped `m_epgLastFailedAt`
-  // (`EnsureEpgLoaded()`, `PVRDispatcharr.cpp`), further delaying the
-  // *next* attempt for a reason unrelated to the guide fetch itself.
-  // `EnsureEpgLoaded()`'s own retry gate already throttles how often this
-  // is attempted regardless.
-  //
-  // /output/epg returns raw XML, not JSON -- issue Request() manually via
-  // a small local curl call instead of the JSON-oriented Request() helper.
+  xmlOut.clear();
+  if (xtreamIds)
+    xtreamIds->clear();
+  if (Proxy().Enabled())
+  {
+    std::string query;
+    if (!GetXtreamGuideQuery(query, error))
+      return false;
+    if (!query.empty())
+    {
+      if (xtreamIds)
+      {
+        std::string body;
+        if (!FetchXtream("/player_api.php?action=get_live_streams&" + query, body, kMaxJsonResponseBytes, error,
+                         httpStatusOut, responseUnusableOut))
+          return false;
+        json rows;
+        bool dropped = false;
+        std::string ignored;
+        if (!ParseJsonResponseBody(body, rows, ignored, &dropped) || dropped || !ParseXtreamGuideIds(rows, *xtreamIds))
+        {
+          error = "Invalid or ambiguous Xtream guide channel mapping";
+          if (responseUnusableOut)
+            *responseUnusableOut = true;
+          return false;
+        }
+      }
+      return FetchXtream("/xmltv.php" + BuildXmlTvQuery(prevDays) + "&" + query, xmlOut, kMaxXmlTvResponseBytes,
+                         error, httpStatusOut, responseUnusableOut);
+    }
+  }
+
+  // Direct installations and proxy accounts without XC keep the original
+  // network-restricted XMLTV endpoint. An XC failure never retries this path.
   CurlEasyHandle curlHandle;
   if (!curlHandle)
   {
@@ -1105,7 +1120,6 @@ bool DispatcharrClient::GetXmlTvGuide(std::string& xmlOut, std::string& error, l
   }
   CURL* curl = curlHandle.get();
   std::string url = BaseUrl() + kEpgOutputPath + BuildXmlTvQuery(prevDays);
-  xmlOut.clear();
   BoundedStringSink xmlSink{&xmlOut, kMaxXmlTvResponseBytes};
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, BoundedWriteCallback);
@@ -2331,6 +2345,66 @@ DispatcharrClient::GetReusableAnswer(const char* path, ReusableJson& memo, std::
   std::lock_guard<std::mutex> lock(m_reusableAnswersMutex);
   memo.Store(shared, std::chrono::steady_clock::now(), ticket);
   return shared;
+}
+
+// Get the profile through the normal authenticated, short-lived memo. Keep the
+// password out of settings, playback URLs, the JSON request logger and errors.
+bool DispatcharrClient::GetXtreamGuideQuery(std::string& query, std::string& error)
+{
+  if (!EnsureAuthenticated(error))
+    return false;
+  const auto answer = GetReusableAnswer(kCurrentUserPath, m_currentUserAnswer, error);
+  if (!answer)
+    return false;
+  if (answer->droppedTooDeep || !XtreamGuideQuery(answer->value, query))
+  {
+    error = "Invalid Dispatcharr profile for guide access";
+    return false;
+  }
+  return true;
+}
+
+bool DispatcharrClient::FetchXtream(const std::string& path, std::string& output, std::size_t limit,
+                                   std::string& error, long* httpStatusOut, bool* responseUnusableOut)
+{
+  CurlEasyHandle handle;
+  CurlHeaderList headers;
+  CURL* curl = handle.get();
+  BoundedStringSink sink{&output, limit};
+  output.clear();
+  if (httpStatusOut)
+    *httpStatusOut = 0;
+  if (!curl || !Proxy().Enabled() || !m_config.verifySsl ||
+      !headers.Install(curl, Proxy(), BaseUrl() + path, BaseUrl()))
+  {
+    error = "Could not prepare the protected Xtream guide request";
+    return false;
+  }
+  ApplyStandardCurlOptions(curl, GetCurlShare());
+  // Query credentials are private to these exact endpoints. No redirects, even
+  // to another path on this origin. No bearer token, API key or response text.
+  if (curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
+      curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(m_config.timeoutSeconds) * 4) != CURLE_OK ||
+      curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, BoundedWriteCallback) != CURLE_OK ||
+      curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink) != CURLE_OK)
+  {
+    error = "Could not configure the Xtream guide transfer";
+    return false;
+  }
+  const auto result = curl_easy_perform(curl);
+  long status = 0;
+  if (result == CURLE_OK)
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+  if (httpStatusOut)
+    *httpStatusOut = status;
+  if (result == CURLE_OK && status == 200)
+    return true;
+  output.clear();
+  if (responseUnusableOut)
+    *responseUnusableOut = sink.exceeded || sink.allocationFailed;
+  error = result == CURLE_OK ? "Xtream guide request returned HTTP " + std::to_string(status)
+                            : std::string("Xtream guide transfer failed: ") + curl_easy_strerror(result);
+  return false;
 }
 
 bool DispatcharrClient::FindCoreSettingsRow(const std::string& key, int& idOut, json& valueOut, std::string& error,
