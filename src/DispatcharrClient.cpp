@@ -303,7 +303,7 @@ DispatcharrClient::DispatcharrClient(Config config) : m_config(std::move(config)
     kodi::QueueNotification(
         QUEUE_ERROR, "",
         Proxy().standardLogin
-            ? "Secure remote login requires verified HTTPS. Clear both legacy proxy fields."
+            ? "Secure remote login requires verified HTTPS. Clear both optional reverse proxy fields."
             : "Reverse proxy authentication requires verified HTTPS, an X- header and a secret without spaces.");
     throw std::invalid_argument("Invalid reverse proxy configuration");
   }

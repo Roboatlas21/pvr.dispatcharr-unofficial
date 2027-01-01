@@ -15,7 +15,7 @@ struct ProxyAuth
   std::string name;
   std::string value;
 
-  // Remote transport protections are independent of legacy header injection.
+  // Remote transport protections apply with or without the optional proxy header.
   bool standardLogin = false;
 
   bool UsesHeader() const

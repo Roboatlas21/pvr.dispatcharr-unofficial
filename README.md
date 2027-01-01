@@ -11,14 +11,15 @@ The upstream repository instructions below install the stock client and may repl
 
 Follow [Secure remote login](docs/STANDARD_LOGIN.md) for the nginx examples and migration steps.
 Enable **Use HTTPS**, **Verify SSL certificate** and **Secure remote login**. Enter your usual
-Dispatcharr credentials and leave both legacy fields blank. Set a separate Xtream password on the
+Dispatcharr credentials and leave both optional reverse proxy fields blank. Set a separate Xtream password on the
 account in Dispatcharr. The addon retrieves it for XMLTV and live playback. Server-side timeshift
 still requires the existing plugin and an admin account. This mode exposes a rate-limited login
 endpoint and the specific PVR routes. Review the security notes before switching a public host.
 
-### Legacy header mode
+### Optional reverse proxy header
 
-Leave **Secure remote login** off. Both legacy fields are under Advanced settings.
+Leave **Secure remote login** off. Open **Connection** with the settings level set to **Advanced**
+or **Expert** to see both optional reverse proxy fields.
 
 1. Configure a dedicated HTTPS endpoint with a trusted certificate. Require a separate random
    secret in the same custom header on every route, including the WebSocket upgrade, guide,
@@ -26,8 +27,8 @@ Leave **Secure remote login** off. Both legacy fields are under Advanced setting
    header upstream and keep it out of logs. Preserve Dispatcharr authentication, byte ranges
    and WebSocket upgrades. Disable response buffering for live TV. Keep the backend private.
 2. In the client connection settings enter the proxy hostname and port, enable HTTPS and certificate
-   verification, and keep your Dispatcharr login. Set **Legacy reverse proxy header name** to a dedicated
-   name such as X-Dispatcharr-Proxy and **Legacy reverse proxy secret** to its value. Use a long random
+   verification, and keep your Dispatcharr login. Set **Optional reverse proxy header name** to a dedicated
+   name such as X-Dispatcharr-Proxy and **Optional reverse proxy secret** to its value. Use a long random
    printable ASCII token with no spaces. The field is masked. Protect Kodi settings and backups
    because the saved value is readable there.
 3. Use the Dispatcharr **Proxy** stream profile. **Off** and **Local** use a loopback relay.
@@ -47,7 +48,7 @@ on a shared host. Preserve Xtream authentication on these paths. The password tr
 string, so omit request URLs and query strings from proxy and application logs. Use a separate
 password from the normal login. The addon does not save the Xtream password or pass it to the player.
 
-Direct connections and legacy profiles without an Xtream password use the original `/output/epg` route.
+Direct connections and header-based profiles without an Xtream password use the original `/output/epg` route.
 A rejected Xtream request never retries the anonymous route. Leave it blocked on public hosts
 where all proxy users have Xtream credentials. See [the guide notes](docs/EPG.md).
 

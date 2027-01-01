@@ -7,9 +7,9 @@ polling and conditional fetches. No plugin changes are required.
 
 ## Secure remote login
 
-Use [the standard login configuration](STANDARD_LOGIN.md) with both legacy fields blank. The plugin
+Use [the standard login configuration](STANDARD_LOGIN.md) with both optional reverse proxy fields blank. The plugin
 checks the buffer token on private reads. Only the manifest, playlist and segment paths go to its
-private listener. The steps below apply only to the older header-based mode.
+private listener. The steps below apply only when using the optional reverse proxy header.
 
 ## Route the buffer through the existing proxy
 

@@ -1094,7 +1094,7 @@ void PVRDispatcharr::Initialise()
     {
       kodi::QueueNotification(QUEUE_ERROR, "",
                               "Check the saved HTTPS server. To reset the binding, disable secure remote login, "
-                              "clear both legacy proxy fields and restart before changing servers.");
+                              "clear both optional reverse proxy fields and restart before changing servers.");
       throw std::invalid_argument("Invalid or mismatched reverse proxy settings");
     }
     kodi::QueueNotification(QUEUE_WARNING, "",
