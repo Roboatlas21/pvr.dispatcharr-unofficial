@@ -135,6 +135,7 @@ set(DISPATCHARR_HEADERS
     src/DispatcharrClient.h
     src/DispatcharrTypes.h
     src/XmlTvParser.h
+    src/XtreamGuide.h
     src/WebSocketClient.h
     src/SocketWait.h
     src/CatchupSessionCache.h
