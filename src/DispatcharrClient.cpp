@@ -1119,8 +1119,8 @@ bool DispatcharrClient::GetXmlTvGuide(std::string& xmlOut, std::string& error, l
           return false;
         }
       }
-      return FetchXtream("/xmltv.php" + BuildXmlTvQuery(prevDays) + "&" + query, xmlOut, kMaxXmlTvResponseBytes,
-                         error, httpStatusOut, responseUnusableOut);
+      return FetchXtream("/xmltv.php" + BuildXmlTvQuery(prevDays) + "&" + query, xmlOut, kMaxXmlTvResponseBytes, error,
+                         httpStatusOut, responseUnusableOut);
     }
   }
 
@@ -2575,8 +2575,8 @@ std::string DispatcharrClient::XtreamLiveUrl(int channelId)
   return path.empty() ? std::string{} : BaseUrl() + path;
 }
 
-bool DispatcharrClient::FetchXtream(const std::string& path, std::string& output, std::size_t limit,
-                                   std::string& error, long* httpStatusOut, bool* responseUnusableOut)
+bool DispatcharrClient::FetchXtream(const std::string& path, std::string& output, std::size_t limit, std::string& error,
+                                    long* httpStatusOut, bool* responseUnusableOut)
 {
   CurlEasyHandle handle;
   CurlHeaderList headers;
@@ -2614,7 +2614,7 @@ bool DispatcharrClient::FetchXtream(const std::string& path, std::string& output
   if (responseUnusableOut)
     *responseUnusableOut = sink.exceeded || sink.allocationFailed;
   error = result == CURLE_OK ? "Xtream guide request returned HTTP " + std::to_string(status)
-                            : std::string("Xtream guide transfer failed: ") + curl_easy_strerror(result);
+                             : std::string("Xtream guide transfer failed: ") + curl_easy_strerror(result);
   return false;
 }
 

@@ -960,8 +960,8 @@ private:
   std::shared_ptr<const ReusedJsonAnswer> GetReusableAnswer(const char* path, ReusableJson& memo, std::string& error,
                                                             bool reuseRecentAnswer = true);
   bool GetXtreamGuideQuery(std::string& query, std::string& error);
-  bool FetchXtream(const std::string& path, std::string& output, std::size_t limit,
-                    std::string& error, long* httpStatusOut, bool* responseUnusableOut);
+  bool FetchXtream(const std::string& path, std::string& output, std::size_t limit, std::string& error,
+                   long* httpStatusOut, bool* responseUnusableOut);
   // Guards the two memos below, never held across a request.
   std::mutex m_reusableAnswersMutex;
   ReusableJson m_coreSettingsAnswer{dispatcharr::kReusableAnswerMaxAge};

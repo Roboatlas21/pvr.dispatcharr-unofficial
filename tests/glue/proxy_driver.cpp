@@ -199,6 +199,8 @@ int main(int argc, char** argv)
                           [&](int id) { return client.XtreamLiveUrl(id); });
       assert(relay.Register(base + "/proxy/ts/stream/test").empty());
       assert(relay.RegisterXtream(0).empty());
+      // Piers must also warm the authenticated route. The native URL is deliberately blocked.
+      assert(client.StartLiveStreamWarmUp(base + "/proxy/ts/stream/test", 10));
       const auto live = relay.RegisterXtream(10);
       assert(!live.empty() && live == relay.RegisterXtream(10) && live != relay.RegisterXtream(11));
       assert(live.find("xc-secret") == std::string::npos);
@@ -215,6 +217,8 @@ int main(int argc, char** argv)
       client.CloseRecordedStream(id);
       assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");
       assert(client.OpenLiveTimeshiftStream("abcd", error));
+      // Refresh the growing fixture past the three-segment read-ahead margin before seeking.
+      assert(client.SeekLiveTimeshiftStream(0, SEEK_END) == 30);
       assert(client.SeekLiveTimeshiftStream(22, SEEK_SET) == 22);
       assert(client.ReadLiveTimeshiftStream(bytes, 4) == 4);
       assert(std::string(reinterpret_cast<char*>(bytes), 4) == "2345");

@@ -617,6 +617,7 @@ def check_standard(binary):
     assert "/timeshift/abcd/seg_00002.ts" in hits[before:]
     assert hits[before:].count("/xmltv.php") == 3 and "/output/epg" not in hits[before:]
     assert not any(path.startswith("/proxy/ts/") for path in hits[before:])
+    assert sum(path.endswith("/10.ts") for path in hits[before:]) >= 3  # Warm-up, GET and HEAD
     assert not (Path(tmp) / "standard.log").read_text()
     assert not errors, errors
     check_traps()

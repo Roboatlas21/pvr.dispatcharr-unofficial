@@ -3690,7 +3690,7 @@ bool PVRDispatcharr::EnsureEpgLoaded(dispatcharr::GuideMap& heldBefore)
     }
     guidePrevDays = dispatcharr::ComputeGuidePrevDays(offeredCatchupDays);
     needsXtreamMapping = m_client.Proxy().Enabled() &&
-                          std::any_of(m_channels.begin(), m_channels.end(), dispatcharr::NeedsXtreamMapping);
+                         std::any_of(m_channels.begin(), m_channels.end(), dispatcharr::NeedsXtreamMapping);
   }
   bool guideUnusable = false;
   XtreamGuideIds xtreamIds;
