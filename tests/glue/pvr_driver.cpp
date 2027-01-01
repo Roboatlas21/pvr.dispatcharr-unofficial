@@ -618,6 +618,16 @@ int main(int argc, char** argv)
     if (!accepted() || std::filesystem::exists(path) || std::filesystem::exists(pending) ||
         std::filesystem::exists(artwork) || std::filesystem::exists(artwork + ".tmp"))
       FAIL("proxy reset left a binding or artwork routes");
+    set("secure_remote_login", "true");
+    if (!accepted() || !containsExactly(path, record))
+      FAIL("standard login did not bind the verified server");
+    set("port", g_port == 443 ? "8443" : "443");
+    if (accepted() || !containsExactly(path, record))
+      FAIL("standard login accepted a different server");
+    set("port", std::to_string(g_port));
+    set("secure_remote_login", "false");
+    if (!accepted() || std::filesystem::exists(path))
+      FAIL("standard login failed to clear its binding");
     set("proxy_header_name", "X-Dispatcharr-Proxy");
     set("proxy_header_value", "proxy-test-canary");
     if (!accepted())

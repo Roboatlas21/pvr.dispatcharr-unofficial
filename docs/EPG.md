@@ -7,14 +7,15 @@
 With a verified proxy connection, the addon reuses the current user's profile and reads
 `custom_properties.xc_password`. When set, the addon fetches `/xmltv.php` with the account's
 username and Xtream password, the usual channel number option and the same catch-up window.
-Only the configured proxy header goes with the query. Both Xtream endpoints refuse redirects.
-Errors retain the last guide and do not trigger an unauthenticated retry. A successful profile
-with no Xtream password and direct connections use the standard export described below.
+Only legacy connections attach a proxy header. Both Xtream endpoints refuse redirects.
+Errors retain the last guide and do not trigger an unauthenticated retry. [Secure remote login](STANDARD_LOGIN.md)
+requires an Xtream password. Direct connections and legacy profiles without an Xtream password
+use the standard export described below.
 
 Whole-numbered lineups require just the XMLTV export. For fractional or missing numbers,
 Dispatcharr assigns new integer IDs for Xtream. A separate `get_live_streams` call maps
 `epg_channel_id` through `stream_id` to the native channel key before publishing the guide.
-An ambiguous mapping fails the refresh. Channel playback and DVR still use the native API.
+An ambiguous mapping fails the refresh. DVR uses the native API. Secure remote login uses Xtream for live TV.
 
 ## Confirmed channel JSON fields (`GET /api/channels/channels/`)
 

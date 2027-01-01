@@ -5,6 +5,12 @@ and the [Timeshift Buffer plugin](../dispatcharr-plugin/timeshift_buffer/README.
 The plugin requires a Dispatcharr admin account. Use the current plugin for direct manifest
 polling and conditional fetches. No plugin changes are required.
 
+## Secure remote login
+
+Use [the standard login configuration](STANDARD_LOGIN.md) with both legacy fields blank. The plugin
+checks the buffer token on private reads. Only the manifest, playlist and segment paths go to its
+private listener. The steps below apply only to the older header-based mode.
+
 ## Route the buffer through the existing proxy
 
 1. Keep the Dispatcharr API and plugin private. From the proxy, reach the plugin's **Buffer server port**
@@ -22,7 +28,7 @@ polling and conditional fetches. No plugin changes are required.
    any CDN. Disable caching and buffering. Preserve HTTP 206, Content-Range, ETag and HTTP 304.
 4. In Kodi, enable HTTPS and certificate verification and configure both reverse proxy fields.
    Select **Live TV pause/rewind → Server-side (Dispatcharr plugin)**, then restart the addon.
-   With both proxy fields blank the client uses the original direct HTTP file server, even if
+   With secure remote login off and both proxy fields blank the client uses the original direct HTTP file server, even if
    the API uses HTTPS.
 
 ### Nginx example
