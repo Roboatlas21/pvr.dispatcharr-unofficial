@@ -442,19 +442,19 @@ msgid "Used by the addon itself to have Kodi apply a settings change made while 
 msgstr ""
 
 msgctxt "#30126"
-msgid "Legacy reverse proxy header name"
+msgid "Optional reverse proxy header name"
 msgstr ""
 
 msgctxt "#30127"
-msgid "Optional. Use a custom name such as X-Dispatcharr-Proxy. Requires verified HTTPS. Server-side timeshift needs the protected /timeshift/ route. Leave both proxy fields empty to disable."
+msgid "Enter the header name configured on your reverse proxy, such as X-Dispatcharr-Proxy. Requires verified HTTPS. Server-side timeshift needs the protected /timeshift/ route. Leave both proxy fields empty to disable."
 msgstr ""
 
 msgctxt "#30128"
-msgid "Legacy reverse proxy secret"
+msgid "Optional reverse proxy secret"
 msgstr ""
 
 msgctxt "#30129"
-msgid "For older proxies only. Clear both legacy fields before switching to secure remote login."
+msgid "Enter the secret configured on your reverse proxy. Set both proxy fields together and leave Secure remote login off."
 msgstr ""
 
 msgctxt "#30130"
@@ -462,5 +462,5 @@ msgid "Secure remote login"
 msgstr ""
 
 msgctxt "#30131"
-msgid "Use your Dispatcharr login over verified HTTPS. Set a separate Xtream password on the server for guide and live TV. Leave both legacy proxy fields empty."
+msgid "Use your Dispatcharr login over verified HTTPS. Set a separate Xtream password on the server for guide and live TV. Leave both optional reverse proxy fields empty."
 msgstr ""

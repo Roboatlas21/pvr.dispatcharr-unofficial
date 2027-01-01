@@ -7,9 +7,9 @@
 With a verified proxy connection, the addon reuses the current user's profile and reads
 `custom_properties.xc_password`. When set, the addon fetches `/xmltv.php` with the account's
 username and Xtream password, the usual channel number option and the same catch-up window.
-Only legacy connections attach a proxy header. Both Xtream endpoints refuse redirects.
+The addon sends the optional proxy header only when configured. Both Xtream endpoints refuse redirects.
 Errors retain the last guide and do not trigger an unauthenticated retry. [Secure remote login](STANDARD_LOGIN.md)
-requires an Xtream password. Direct connections and legacy profiles without an Xtream password
+requires an Xtream password. Direct connections and header-based profiles without an Xtream password
 use the standard export described below.
 
 Whole-numbered lineups require just the XMLTV export. For fractional or missing numbers,
